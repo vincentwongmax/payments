@@ -32,9 +32,37 @@ export const MARK_COLORS = [
   '#3f51b5',
 ]
 
+/* 顏色選擇盤（7 色＋自訂）：標記底色與文字顏色共用 */
+export const PICKER_COLORS = [
+  '#ffffff',
+  '#1f2937',
+  '#d64545',
+  '#e08a1e',
+  '#2f8f5b',
+  '#2f6fdc',
+  '#8b5cf6',
+]
+/* 預設顏色：文字標記是淡黃底深色字；人物標記是人物色＋白字 */
+export const DEFAULT_TEXT_BG = '#fff7cc'
+export const DEFAULT_TEXT_COLOR = '#3d3200'
+export const DEFAULT_PERSON_TEXT_COLOR = '#ffffff'
+
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n))
 const round = (n, digits) => Number(n.toFixed(digits))
-const HEX_COLOR = /^#[0-9a-f]{6}$/i
+
+/** 色碼整理成 #rrggbb（也收 3 碼 #abc）；不是色碼就回傳空字串 */
+export function normalizeHexColor(value) {
+  const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(value ?? '').trim())
+  if (!m) return ''
+  const hex =
+    m[1].length === 3
+      ? m[1]
+          .split('')
+          .map((c) => c + c)
+          .join('')
+      : m[1]
+  return `#${hex.toLowerCase()}`
+}
 
 /** 標記在圖片上的相對座標：限制在 0～1（圖片範圍內），留 4 位小數 */
 export function clampMarkCoord(value) {
@@ -80,13 +108,15 @@ export function normalizeMark(raw) {
   const personName = kind === PERSON_MARK ? String(raw.personName ?? '').trim().slice(0, 40) : ''
   if (kind === PERSON_MARK && !personId && !personName) return null
 
-  const storedColor = String(raw.color ?? '')
+  const isPerson = kind === PERSON_MARK
+  /* 標記底色：人物標記預設跟著人物、文字標記預設淡黃色；使用者可以自己換 */
   const color =
-    kind === PERSON_MARK
-      ? HEX_COLOR.test(storedColor)
-        ? storedColor
-        : markColorFor(personId || personName)
-      : ''
+    normalizeHexColor(raw.color) ||
+    (isPerson ? markColorFor(personId || personName) : DEFAULT_TEXT_BG)
+  /* 文字顏色：人物標記預設白色、文字標記預設深咖啡色 */
+  const textColor =
+    normalizeHexColor(raw.textColor) ||
+    (isPerson ? DEFAULT_PERSON_TEXT_COLOR : DEFAULT_TEXT_COLOR)
 
   return {
     id: String(raw.id || uid()),
@@ -94,6 +124,7 @@ export function normalizeMark(raw) {
     personId,
     personName,
     color,
+    textColor,
     text,
     x: clampMarkCoord(raw.x),
     y: clampMarkCoord(raw.y),
@@ -125,6 +156,7 @@ export function createPersonMark(person, x, y, id = uid()) {
     personId: person?.id ?? '',
     personName: person?.name ?? '',
     color: markColorFor(person?.id ?? person?.name ?? ''),
+    textColor: DEFAULT_PERSON_TEXT_COLOR,
     x,
     y,
     scale: DEFAULT_MARK_SCALE,
@@ -133,7 +165,16 @@ export function createPersonMark(person, x, y, id = uid()) {
 
 /** 新增一個文字標記 */
 export function createTextMark(text, x, y, id = uid()) {
-  return normalizeMark({ id, kind: TEXT_MARK, text, x, y, scale: DEFAULT_MARK_SCALE })
+  return normalizeMark({
+    id,
+    kind: TEXT_MARK,
+    text,
+    color: DEFAULT_TEXT_BG,
+    textColor: DEFAULT_TEXT_COLOR,
+    x,
+    y,
+    scale: DEFAULT_MARK_SCALE,
+  })
 }
 
 /** 拖曳移動：dx、dy 是螢幕位移，除以圖片實際顯示的寬高換成相對座標 */
@@ -155,6 +196,19 @@ export function scaleMarkByFactor(mark, factor) {
 export function setMarkOpacity(mark, value) {
   if (!mark) return mark
   mark.opacity = clampMarkOpacity(value)
+  return mark
+}
+
+/**
+ * 改標記的顏色：target = 'mark' 改標記底色、'text' 改文字顏色。
+ * 只收 #rgb／#rrggbb 色碼，其他值忽略。
+ */
+export function setMarkColor(mark, value, target = 'mark') {
+  if (!mark) return mark
+  const hex = normalizeHexColor(value)
+  if (!hex) return mark
+  if (target === 'text') mark.textColor = hex
+  else mark.color = hex
   return mark
 }
 

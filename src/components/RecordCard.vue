@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import flatpickr from 'flatpickr'
 import 'flatpickr/dist/flatpickr.min.css'
 import { Mandarin } from 'flatpickr/dist/l10n/zh.js'
-import { beneficiaryText as joinBeneficiaries } from '../lib/persons.js'
+import { beneficiaryTotals, formatAmount, pruneSplits, splitTotal } from '../lib/splits.js'
 import { fmtDateTime, relativeTime, toAmountText } from '../lib/util.js'
 
 const props = defineProps({
@@ -31,6 +31,7 @@ const emit = defineEmits([
   'save-note',
   'attach',
   'select',
+  'edit-splits',
 ])
 
 const r = computed(() => props.record)
@@ -254,17 +255,28 @@ const statusKind = (rec) => {
 /* 失敗或已跳過的，可以點標籤重新辨識（鎖定的不行） */
 const canRetry = (rec) => !rec.locked && (rec.ocrStatus === 'error' || rec.ocrStatus === 'skipped')
 
-/*
- * 受益人的名字，用「.」接起來（Vincent.Ben.Ken）——鎖定時只顯示已選的這幾個。
- */
-const beneficiaryText = computed(() => joinBeneficiaries(r.value, props.persons))
-
-/* 已選的受益人名字（鎖定時用 chips 的樣子顯示這幾個，但按不動） */
-const beneficiaryNames = computed(() =>
+/* 已選的受益人（名字＋id；鎖定時用 chips 的樣子顯示這幾個，但按不動） */
+const selectedBeneficiaries = computed(() =>
   (r.value.beneficiaryIds ?? [])
-    .map((id) => props.persons.find((p) => p.id === id)?.name ?? r.value.beneficiaryNames?.[id] ?? '')
-    .filter(Boolean),
+    .map((id) => ({
+      id,
+      name: props.persons.find((p) => p.id === id)?.name ?? r.value.beneficiaryNames?.[id] ?? '',
+    }))
+    .filter((b) => b.name),
 )
+
+/* 金額分配：每位受益人的小計（主頁名字下方的小標籤會顯示這個金額） */
+const hasSplits = computed(() => (r.value.splits?.length ?? 0) > 0)
+const splitTotals = computed(() => beneficiaryTotals(r.value.splits))
+const amountFor = (personId) => splitTotals.value[personId] ?? 0
+/* 有分配、但總和跟「付款多少錢」對不上 → 「更多」按鈕變橘色提醒 */
+const splitMismatch = computed(() => {
+  if (!hasSplits.value) return false
+  const total = splitTotal(r.value.splits)
+  const target = Number(String(r.value.amount ?? '').trim())
+  const targetValue = Number.isFinite(target) && target > 0 ? target : 0
+  return Math.abs(total - targetValue) >= 0.005
+})
 
 /* 這一筆有哪幾個欄位還沒填（用來把那幾個欄位框起來） */
 const miss = (key) => props.missFields.includes(key)
@@ -285,6 +297,7 @@ const allSelected = computed(
 
 function toggleAllBeneficiaries() {
   r.value.beneficiaryIds = allSelected.value ? [] : props.persons.map((p) => p.id)
+  if (r.value.splits?.length) r.value.splits = pruneSplits(r.value.splits, r.value.beneficiaryIds)
 }
 
 function chooseAmount(a) {
@@ -305,7 +318,11 @@ function toggleBeneficiary(id) {
   const list = r.value.beneficiaryIds
   const at = list.indexOf(id)
   if (at < 0) list.push(id)
-  else list.splice(at, 1)
+  else {
+    list.splice(at, 1)
+    /* 拿掉受益人時，他的金額分配列也一起拿掉（整列沒人就整列刪除） */
+    if (r.value.splits?.length) r.value.splits = pruneSplits(r.value.splits, list)
+  }
 }
 </script>
 
@@ -587,9 +604,21 @@ function toggleBeneficiary(id) {
         <span class="lbl">受益人（可多選）</span>
         <!-- 鎖定之後不能再改：保留原本 chips 的樣子，但只顯示已經選的那幾位、按不動 -->
         <div v-if="locked" class="chips">
-          <span v-if="!beneficiaryNames.length" class="chip is-static is-empty">沒有選受益人</span>
-          <span v-for="(name, i) in beneficiaryNames" :key="`${name}-${i}`" class="chip on is-static">
-            {{ name }}
+          <span v-if="!selectedBeneficiaries.length" class="chip is-static is-empty">沒有選受益人</span>
+          <span
+            v-for="b in selectedBeneficiaries"
+            :key="b.id"
+            class="chip on is-static"
+            :class="{ 'has-amount': hasSplits }"
+          >
+            <span class="chip-name">{{ b.name }}</span>
+            <span v-if="hasSplits" class="chip-amount">
+              <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z" />
+                <circle cx="7.5" cy="7.5" r="1.2" />
+              </svg>
+              {{ formatAmount(amountFor(b.id)) }}
+            </span>
           </span>
         </div>
         <div v-else-if="persons.length" class="chips">
@@ -606,10 +635,37 @@ function toggleBeneficiary(id) {
             :key="p.id"
             type="button"
             class="chip"
-            :class="{ on: r.beneficiaryIds.includes(p.id) }"
+            :class="{
+              on: r.beneficiaryIds.includes(p.id),
+              'has-amount': r.beneficiaryIds.includes(p.id) && hasSplits,
+            }"
             @click="toggleBeneficiary(p.id)"
           >
-            {{ p.name }}
+            <span class="chip-name">{{ p.name }}</span>
+            <span v-if="r.beneficiaryIds.includes(p.id) && hasSplits" class="chip-amount">
+              <svg viewBox="0 0 24 24" width="10" height="10" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M20.6 13.4l-7.2 7.2a2 2 0 0 1-2.8 0L3 13V3h10l7.6 7.6a2 2 0 0 1 0 2.8z" />
+                <circle cx="7.5" cy="7.5" r="1.2" />
+              </svg>
+              {{ formatAmount(amountFor(p.id)) }}
+            </span>
+          </button>
+          <!-- 受益人的最後（最後一位的右手邊）：更多 → 打開金額分配頁面 -->
+          <button
+            v-if="r.beneficiaryIds.length"
+            type="button"
+            class="chip chip-more"
+            :class="{ 'has-mismatch': splitMismatch }"
+            :title="splitMismatch ? '分配金額和付款金額對不上，點這裡調整' : '分配金額：精細調整每位受益人的金額'"
+            aria-label="分配金額"
+            @click.stop="emit('edit-splits', r)"
+          >
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
+              <circle cx="5" cy="12" r="1.8" />
+              <circle cx="12" cy="12" r="1.8" />
+              <circle cx="19" cy="12" r="1.8" />
+            </svg>
+            <span>更多</span>
           </button>
         </div>
         <p v-else class="hint">還沒有可選的人物。</p>
@@ -789,6 +845,11 @@ function toggleBeneficiary(id) {
 .rec.locked .chip-all {
   border-color: var(--line-strong);
   background: var(--surface-2);
+  color: var(--muted);
+}
+
+.rec.locked .chip-amount {
+  background: rgba(24, 38, 26, 0.07);
   color: var(--muted);
 }
 
@@ -1206,6 +1267,10 @@ function toggleBeneficiary(id) {
 }
 
 .chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   min-height: 32px;
   padding: 0 11px;
   border: 1px solid var(--line-strong);
@@ -1213,7 +1278,62 @@ function toggleBeneficiary(id) {
   background: var(--surface);
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   cursor: pointer;
+}
+
+/* 有分配金額的受益人：名字在上、金額小標籤在下（同一個 chip 裡） */
+.chip.has-amount {
+  flex-direction: column;
+  gap: 2px;
+  min-height: 46px;
+  padding: 4px 11px 5px;
+  border-radius: 13px;
+  line-height: 1.15;
+}
+
+.chip-name {
+  display: block;
+}
+
+.chip-amount {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(47, 111, 78, 0.14);
+  color: var(--accent-dark);
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+  font-variant-numeric: tabular-nums;
+}
+
+.chip-amount svg {
+  flex: none;
+}
+
+/* 受益人的「更多」：打開金額分配頁面；分配總和對不上時變橘色提醒 */
+.chip-more {
+  border-style: dashed;
+  border-color: var(--accent);
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 650;
+  gap: 3px;
+}
+
+.chip-more:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.chip-more.has-mismatch {
+  border-style: solid;
+  border-color: var(--warn);
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 /* 「多個金額」那一排最左邊的關閉鈕：不用搶眼的小圓形圖示 */

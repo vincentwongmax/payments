@@ -26,10 +26,23 @@ import {
   moveMarkBy,
   normalizeMarks,
   PERSON_MARK,
+  PICKER_COLORS,
   scaleMarkByFactor,
   scaleMarkFromDistance,
+  setMarkColor,
   setMarkOpacity,
 } from './lib/marks.js'
+import {
+  equalSplitRows,
+  formatAmount,
+  normalizeSplit,
+  normalizeSplits,
+  pruneSplits,
+  remapSplitPersons,
+  SPLIT_CONTENT_MAX,
+  SPLIT_EXPR_MAX,
+  validateSplitDraft,
+} from './lib/splits.js'
 import { mergeParsed, parsePaymentText, pickDate, pickDefaultAmount, preloadOcr, recognizePasses } from './lib/ocr.js'
 /* 對話框統一走 src/lib/dialog.js（SweetAlert2，樣式在 style.css） */
 import { askChecklist, askConfirm, askText, askTextWithList, pickFromList, warn } from './lib/dialog.js'
@@ -208,6 +221,8 @@ async function removePerson(person) {
   records.value.forEach((r) => {
     if (r.payerId === person.id) r.payerId = defaultPayerId.value
     r.beneficiaryIds = r.beneficiaryIds.filter((id) => id !== person.id)
+    /* 分配列裡如果還有這個人，一起清掉（防禦性） */
+    if (r.splits?.length) r.splits = pruneSplits(r.splits, r.beneficiaryIds)
   })
 }
 
@@ -418,15 +433,19 @@ async function mergeInto() {
   records.value.forEach((r) => {
     if (r.payerId === source.id) r.payerId = target.id
     r.beneficiaryIds = [...new Set(r.beneficiaryIds.map((id) => (id === source.id ? target.id : id)))]
+    /* 金額分配列裡的人物 id 也要一起換過去 */
+    if (r.splits?.length) r.splits = remapSplitPersons(r.splits, new Map([[source.id, target.id]]))
   })
 
-  /* 看圖上的「人物標記」也要跟著換成合併後的人物（名字與顏色一起更新） */
+  /* 看圖上的「人物標記」也要跟著換成合併後的人物（名字與顏色一起更新；
+     使用者自己改過的顏色不要被蓋掉） */
   const remapMarks = (marks) => {
     for (const m of marks ?? []) {
       if (m.kind === PERSON_MARK && m.personId === source.id) {
+        const wasDefault = m.color === markColorFor(source.id)
         m.personId = target.id
         m.personName = target.name
-        m.color = markColorFor(target.id)
+        if (wasDefault) m.color = markColorFor(target.id)
       }
     }
   }
@@ -519,6 +538,8 @@ function baseRecord() {
     extraImages: [],
     /* 看圖標記（主要圖片用的；附加圖片的標記放在各自的 extraImages[i].marks） */
     marks: [],
+    /* 受益人金額分配（splits）：空陣列＝沒有分配，主頁不顯示金額小標籤、匯出維持一列 */
+    splits: [],
     payerId: defaultPayerId.value,
     beneficiaryIds: [],
     note: '',
@@ -1102,8 +1123,9 @@ async function editPlainCell(record, key) {
         checked: (record.beneficiaryIds ?? []).includes(p.id),
       })),
     })
-    if (picked === null) return
+    if (!picked) return
     record.beneficiaryIds = persons.value.filter((p) => picked[p.id]).map((p) => p.id)
+    if (record.splits?.length) record.splits = pruneSplits(record.splits, record.beneficiaryIds)
     return
   }
 
@@ -2479,6 +2501,8 @@ const markPersonId = ref('')
 const markText = ref('')
 const selectedMarkId = ref('')
 const draggingMarkId = ref('')
+/* 顏色列現在要改的是「標記底色（mark）」還是「文字顏色（text）」 */
+const colorTarget = ref('mark')
 
 /* 目前這張圖片真正的 marks 陣列（直接指向記錄裡的資料，改了就會存回本機） */
 const currentMarks = computed(() => {
@@ -2493,9 +2517,22 @@ const markPerson = computed(() => persons.value.find((p) => p.id === markPersonI
 /* 正在「選好人物、等使用者點圖片」的放標記狀態 */
 const markPlacing = computed(() => markPanelOpen.value && !!markPerson.value && !viewing.value?.locked)
 
-/* 目前選取的標記：面板第二行工具列（透明化／放大／縮小／移除）就是操作它 */
+/* 目前選取的標記：面板第二行工具列（透明化／放大／縮小／移除）與第三行顏色列都是操作它 */
 const selectedMark = computed(
   () => currentMarks.value.find((m) => m.id === selectedMarkId.value) ?? null,
+)
+
+/* 只有「標記模式打開、而且這筆沒有鎖定」時才能移動／縮放／改色／刪除標記 */
+const canEditMarks = computed(() => markPanelOpen.value && !viewing.value?.locked)
+
+/* 顏色列目前顯示的色值（沒有選標記時給預設色） */
+const selectedColorValue = computed(() => {
+  const mark = selectedMark.value
+  if (!mark) return colorTarget.value === 'text' ? '#ffffff' : '#2f6f4e'
+  return (colorTarget.value === 'text' ? mark.textColor : mark.color) || '#2f6f4e'
+})
+const selectedColorIsCustom = computed(
+  () => !!selectedMark.value && !PICKER_COLORS.includes(selectedColorValue.value),
 )
 
 /** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
@@ -2515,6 +2552,7 @@ function resetMarkUi(record = viewing.value) {
   markPersonId.value = ''
   markText.value = ''
   selectedMarkId.value = ''
+  colorTarget.value = 'mark'
 }
 
 function openViewer(record) {
@@ -2713,6 +2751,7 @@ function toggleMarkPanel() {
   if (viewing.value?.locked) return
   markPanelOpen.value = !markPanelOpen.value
   if (!markPanelOpen.value) {
+    endMarkDrag()
     markPersonId.value = ''
     markText.value = ''
     selectedMarkId.value = ''
@@ -2726,14 +2765,15 @@ function markAria(mark) {
   return `${kind}：${markLabelOf(mark)}`
 }
 
-/* 標記的位置（圖片相對座標）與大小（倍率）→ 實際樣式 */
+/* 標記的位置（圖片相對座標）、大小（倍率）、底色與文字顏色 → 實際樣式 */
 function markStyle(mark) {
   const scale = mark.scale || 1
+  const isPerson = mark.kind === PERSON_MARK
   return {
     left: `${mark.x * 100}%`,
     top: `${mark.y * 100}%`,
-    '--mark-color':
-      mark.kind === PERSON_MARK ? mark.color || markColorFor(mark.personId) : undefined,
+    '--mark-color': mark.color || (isPerson ? markColorFor(mark.personId) : '#fff7cc'),
+    '--mark-text-color': mark.textColor || (isPerson ? '#ffffff' : '#3d3200'),
     fontSize: `${Math.round(15 * scale * 100) / 100}px`,
   }
 }
@@ -2820,8 +2860,19 @@ function addTextMark() {
 }
 
 function scaleMarkBy(mark, factor) {
-  if (viewing.value?.locked) return
+  if (!canEditMarks.value) return
   scaleMarkByFactor(mark, factor)
+}
+
+/* 顏色列：點 7 個預設色或自訂色，套用到「標記底色」或「文字顏色」 */
+function pickMarkColor(hex) {
+  const mark = selectedMark.value
+  if (!mark || !canEditMarks.value) return
+  setMarkColor(mark, hex, colorTarget.value)
+}
+
+function onCustomColor(event) {
+  pickMarkColor(event.target.value)
 }
 
 function scaleSelectedMark(factor) {
@@ -2839,14 +2890,14 @@ function removeSelectedMark() {
 /* 透明化滑桿（1～100）：拖動時即時套用到選取的標記 */
 function onOpacityRange(event) {
   const mark = selectedMark.value
-  if (!mark) return
+  if (!mark || !canEditMarks.value) return
   setMarkOpacity(mark, event.target.value)
 }
 
 /* 透明化數字框：可以自己打 1～100；打到一半（空字串）先不動，超出範圍會被拉回 1～100 */
 function onOpacityNumber(event) {
   const mark = selectedMark.value
-  if (!mark) return
+  if (!mark || !canEditMarks.value) return
   const raw = String(event.target.value ?? '').trim()
   if (raw === '') return
   const n = Number(raw)
@@ -2863,7 +2914,7 @@ function onOpacityCommit(event) {
 }
 
 function removeMark(mark) {
-  if (viewing.value?.locked) return
+  if (!canEditMarks.value) return
   const list = currentMarks.value
   const at = list.findIndex((m) => m.id === mark.id)
   if (at >= 0) list.splice(at, 1)
@@ -2922,7 +2973,8 @@ function beginMarkDrag(state, event) {
 }
 
 function startMarkDrag(event, mark) {
-  if (viewing.value?.locked) return
+  /* 沒有打開標記模式（或這筆鎖定）時，不能移動標記 */
+  if (!canEditMarks.value) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
   event.stopPropagation()
   event.preventDefault()
@@ -2946,7 +2998,8 @@ function startMarkDrag(event, mark) {
 }
 
 function startMarkResize(event, mark) {
-  if (viewing.value?.locked) return
+  /* 沒有打開標記模式（或這筆鎖定）時，不能縮放標記 */
+  if (!canEditMarks.value) return
   if (event.pointerType === 'mouse' && event.button !== 0) return
   event.stopPropagation()
   event.preventDefault()
@@ -2974,6 +3027,160 @@ const resetZoom = () => (zoom.value = 1)
 /* 手機版（RWD）：點圖片就等於按關閉；桌機版不變，點圖不會關 */
 const onViewerImageClick = () => {
   if (window.matchMedia?.('(max-width: 560px)').matches) viewerEl.value?.close()
+}
+
+/* ---------- 受益人金額分配（splits）：主頁受益人右邊的「更多」 ---------- */
+const splitDialogEl = ref(null)
+const splitRecord = ref(null)
+const splitDraft = ref([])
+const splitListEl = ref(null)
+
+const splitBeneficiaries = computed(() => {
+  const record = splitRecord.value
+  if (!record) return []
+  const ids = new Set(record.beneficiaryIds ?? [])
+  return persons.value.filter((p) => ids.has(p.id))
+})
+
+function splitPersonName(id) {
+  return (
+    persons.value.find((p) => p.id === id)?.name ??
+    splitRecord.value?.personNames?.[id] ??
+    ''
+  )
+}
+
+/* 上方一欄顯示的受益人（已選的受益人＋分配列裡出現過的人） */
+const splitSummaryPeople = computed(() => {
+  const base = splitBeneficiaries.value.map((p) => ({ id: p.id, name: p.name }))
+  const known = new Set(base.map((p) => p.id))
+  for (const row of splitDraft.value) {
+    for (const id of row.beneficiaryIds) {
+      if (known.has(id)) continue
+      known.add(id)
+      base.push({ id, name: splitPersonName(id) || id })
+    }
+  }
+  return base
+})
+
+/* 每一列的下拉選單（可多選）：這筆記錄的受益人；列裡已經有的人也要列出來才取消得掉 */
+function splitRowOptions(row) {
+  const base = splitBeneficiaries.value.map((p) => ({ id: p.id, name: p.name }))
+  const known = new Set(base.map((p) => p.id))
+  for (const id of row?.beneficiaryIds ?? []) {
+    if (known.has(id)) continue
+    known.add(id)
+    base.push({ id, name: splitPersonName(id) || id })
+  }
+  return base
+}
+
+/* 即時檢查：每列的運算結果、合計、每位受益人的金額、差額、可不可以儲存 */
+const splitValidation = computed(() => validateSplitDraft(splitDraft.value, splitRecord.value?.amount))
+const splitRowInfo = computed(() => {
+  const map = new Map()
+  for (const row of splitValidation.value.rows) map.set(row.id, row)
+  return map
+})
+
+const splitStatus = computed(() => {
+  const v = splitValidation.value
+  const record = splitRecord.value
+  const rawAmount = String(record?.amount ?? '').trim()
+  const hasTarget = Number.isFinite(Number(rawAmount)) && Number(rawAmount) > 0
+  if (!v.allValid) return { kind: 'err', text: '還有分配列沒填好' }
+  if (!hasTarget) return { kind: 'warn', text: v.total === 0 ? '主頁尚未填付款金額' : '付款金額不是有效數字' }
+  if (Math.abs(v.diff) < 0.005) return { kind: 'ok', text: '總和等於付款金額' }
+  if (v.diff < 0) return { kind: 'warn', text: `尚差 ${formatAmount(Math.abs(v.diff))}` }
+  return { kind: 'err', text: `超出 ${formatAmount(v.diff)}` }
+})
+
+/* 金額輸入框是運算式時（或格式錯誤）才顯示「= 結果」 */
+function splitShowCalc(row) {
+  const info = splitRowInfo.value.get(row.id)
+  const text = String(row.amountText ?? '').trim()
+  if (!text) return false
+  if (info && !info.eval.ok) return true
+  return /[+\-*/()（）×÷−＋]/.test(text)
+}
+
+function openSplitDialog(record) {
+  if (!record || record.locked) return
+  record.splits = normalizeSplits(record.splits)
+  const existing = record.splits
+  const draft = existing.length
+    ? existing.map((s) => ({
+        id: s.id,
+        beneficiaryIds: [...s.beneficiaryIds],
+        amountText: s.amountText,
+        content: s.content,
+        open: false,
+      }))
+    : equalSplitRows(record.amount, record.beneficiaryIds ?? []).map((row) => ({ ...row, open: false }))
+  splitRecord.value = record
+  splitDraft.value = draft
+  nextTick(() => splitDialogEl.value?.showModal())
+}
+
+function closeSplitDialog() {
+  splitDialogEl.value?.close()
+}
+
+function onSplitDialogClosed() {
+  splitRecord.value = null
+  splitDraft.value = []
+}
+
+function toggleSplitPicker(row) {
+  row.open = !row.open
+}
+
+function toggleSplitBeneficiary(row, id) {
+  const at = row.beneficiaryIds.indexOf(id)
+  if (at < 0) row.beneficiaryIds.push(id)
+  else row.beneficiaryIds.splice(at, 1)
+}
+
+/* 「＋」圖示：按一次就新增一列（受益人／金額／內容） */
+function addSplitRow() {
+  const ids = splitBeneficiaries.value
+  splitDraft.value.push({
+    id: uid(),
+    beneficiaryIds: ids.length === 1 ? [ids[0].id] : [],
+    amountText: '',
+    content: '',
+    open: false,
+  })
+  nextTick(() => {
+    const rows = splitListEl.value?.querySelectorAll('.split-row')
+    rows?.[rows.length - 1]?.scrollIntoView({ block: 'nearest' })
+  })
+}
+
+function removeSplitRow(row) {
+  const at = splitDraft.value.findIndex((r) => r.id === row.id)
+  if (at >= 0) splitDraft.value.splice(at, 1)
+}
+
+/* 完成：總和一定要等於付款金額、每列都要有受益人與有效金額，才寫回記錄 */
+function saveSplits() {
+  const record = splitRecord.value
+  const v = splitValidation.value
+  if (!record || !v.matches) return
+  const saved = []
+  for (const row of v.rows) {
+    const split = normalizeSplit({
+      id: row.id,
+      beneficiaryIds: row.beneficiaryIds,
+      amountText: String(row.amountText ?? '').trim(),
+      amount: row.eval.value,
+      content: row.content,
+    })
+    if (split) saved.push(split)
+  }
+  record.splits = saved
+  closeSplitDialog()
 }
 
 /* ---------- 刷新：加到手機主畫面之後沒有網址列，也沒有下拉重新整理 ---------- */
@@ -3178,15 +3385,18 @@ function applyImport(incoming, decisions, sourceName) {
       if (m.kind !== PERSON_MARK) continue
       const mapped = idMap.get(m.personId)
       if (!mapped || mapped === m.personId) continue
+      const wasDefault = m.color === markColorFor(m.personId)
       m.personId = mapped
       const hit = nextPersons.find((p) => p.id === mapped)
       if (hit) m.personName = hit.name
-      m.color = markColorFor(mapped)
+      if (wasDefault) m.color = markColorFor(mapped)
     }
   }
   for (const r of added) {
     remapMarksToPersons(r.marks)
     for (const img of r.extraImages ?? []) remapMarksToPersons(img.marks)
+    /* 金額分配列裡的人物也要換成對齊後的 id */
+    if (r.splits?.length) r.splits = remapSplitPersons(normalizeSplits(r.splits), idMap)
     records.value.push({
       ...r,
       seq: nextSeq(),
@@ -3604,6 +3814,8 @@ function serializeRecord(r) {
     })),
     /* 看圖標記（主要圖片的）：跟著記錄一起存 */
     marks: normalizeMarks(r.marks).map((m) => ({ ...m })),
+    /* 受益人金額分配：跟著記錄一起存 */
+    splits: normalizeSplits(r.splits).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] })),
     payerId: r.payerId,
     beneficiaryIds: [...r.beneficiaryIds],
     /* 人物名字的快照：人物不見時才有辦法把他補回來（見 lib/persons.js） */
@@ -3856,6 +4068,7 @@ function applySheetData(recs, ps) {
         url: file ? URL.createObjectURL(file) : '',
         extraImages,
         marks: normalizeMarks(r.marks),
+        splits: normalizeSplits(r.splits),
         ocrStatus: r.ocrStatus === 'running' ? 'pending' : r.ocrStatus,
       }
     })
@@ -5112,6 +5325,7 @@ onUnmounted(() => {
           @save-note="onSaveNoteCategory"
           @attach="attachImage"
           @select="selectRecord"
+          @edit-splits="openSplitDialog"
         />
       </div>
     </section>
@@ -5393,10 +5607,15 @@ onUnmounted(() => {
 
         <!-- 標記面板：按了「標記」按鈕才出現
              第一行：標記人物＋文字（同一行；手機的「人物」用短標籤、加入文字是圖示）
-             第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除） -->
+             第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除）
+             第三行：顏色（標記底色／文字顏色，7 色＋自訂色） -->
         <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
           <div class="mark-row mark-row-main">
             <label class="mark-panel-label" for="mark-person-select">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="8" r="3.5" />
+                <path d="M5 20a7 7 0 0 1 14 0" />
+              </svg>
               <span class="full-label">標記人物</span><span class="short-label">人物</span>
             </label>
             <select
@@ -5519,6 +5738,63 @@ onUnmounted(() => {
               <span class="hide-rwd">移除</span>
             </button>
           </div>
+          <!-- 第三行：顏色（標記底色／文字顏色，7 個預設色＋自訂色） -->
+          <div class="mark-row mark-row-colors" :class="{ 'is-idle': !selectedMark }">
+            <div class="mark-color-target" role="group" aria-label="要變更標記的哪個顏色">
+              <button
+                type="button"
+                class="mark-seg"
+                :class="{ on: colorTarget === 'mark' }"
+                :aria-pressed="colorTarget === 'mark'"
+                title="變更標記底色"
+                @click="colorTarget = 'mark'"
+              >
+                標記
+              </button>
+              <button
+                type="button"
+                class="mark-seg"
+                :class="{ on: colorTarget === 'text' }"
+                :aria-pressed="colorTarget === 'text'"
+                title="變更文字顏色"
+                @click="colorTarget = 'text'"
+              >
+                文字
+              </button>
+            </div>
+            <div class="mark-swatches" role="group" :aria-label="colorTarget === 'text' ? '文字顏色' : '標記顏色'">
+              <button
+                v-for="c in PICKER_COLORS"
+                :key="c"
+                type="button"
+                class="mark-swatch"
+                :class="{ on: !!selectedMark && selectedColorValue === c }"
+                :style="{ '--sw': c }"
+                :aria-label="`${colorTarget === 'text' ? '文字' : '標記'}顏色 ${c}`"
+                :title="c"
+                :aria-disabled="!selectedMark"
+                @click="pickMarkColor(c)"
+              />
+              <label
+                class="mark-swatch mark-swatch-custom"
+                :class="{ on: selectedColorIsCustom, 'is-custom': selectedColorIsCustom, 'is-busy': !selectedMark }"
+                :style="{ '--sw': selectedColorValue }"
+                title="自訂顏色"
+              >
+                <input
+                  type="color"
+                  class="mark-color-input"
+                  :value="selectedColorValue"
+                  :disabled="!selectedMark"
+                  aria-label="自訂顏色"
+                  @input="onCustomColor"
+                />
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </label>
+            </div>
+          </div>
         </div>
 
         <p v-if="viewerMsg" class="viewer-msg">{{ viewerMsg }}</p>
@@ -5533,8 +5809,9 @@ onUnmounted(() => {
             @click="onCanvasClick"
           >
             <img :src="currentImage.url" :alt="currentImage.fileName" draggable="false" />
-            <!-- 標記圖層：位置用圖片相對座標（%），所以縮放時會跟著圖片上的同一個點 -->
-            <div class="mark-layer" :class="{ 'is-locked': viewing.locked }">
+            <!-- 標記圖層：位置用圖片相對座標（%），所以縮放時會跟著圖片上的同一個點；
+                 沒有打開標記模式時（is-idle）不能點、不能移動 -->
+            <div class="mark-layer" :class="{ 'is-locked': viewing.locked, 'is-idle': !markPanelOpen }">
               <div
                 v-for="mark in currentMarks"
                 :key="mark.id"
@@ -5553,14 +5830,17 @@ onUnmounted(() => {
                 :data-mark-y="mark.y"
                 :data-mark-scale="mark.scale"
                 :data-mark-opacity="mark.opacity ?? 100"
+                :data-mark-color="mark.color ?? ''"
+                :data-mark-text-color="mark.textColor ?? ''"
                 role="button"
-                tabindex="0"
+                :tabindex="canEditMarks ? 0 : -1"
                 :aria-label="markAria(mark)"
                 :aria-pressed="mark.id === selectedMarkId"
+                :aria-disabled="!canEditMarks"
                 @pointerdown="startMarkDrag($event, mark)"
                 @click.stop
-                @keydown.enter.prevent="selectedMarkId = mark.id"
-                @keydown.space.prevent="selectedMarkId = mark.id"
+                @keydown.enter.prevent="canEditMarks && (selectedMarkId = mark.id)"
+                @keydown.space.prevent="canEditMarks && (selectedMarkId = mark.id)"
                 @keydown.delete.prevent="removeMark(mark)"
                 @keydown.backspace.prevent="removeMark(mark)"
               >
@@ -5569,7 +5849,7 @@ onUnmounted(() => {
                   <span class="mark-label">{{ markLabelOf(mark) }}</span>
                 </span>
                 <span
-                  v-if="mark.id === selectedMarkId && !viewing.locked"
+                  v-if="mark.id === selectedMarkId && canEditMarks"
                   class="mark-resize"
                   :class="markResizeClass(mark)"
                   title="拖曳調整大小"
@@ -5625,6 +5905,200 @@ onUnmounted(() => {
             <button type="button" class="btn btn-icon" @click="resetZoom">還原</button>
           </span>
           <button type="button" class="btn" @click="closeViewer()">關閉</button>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- 受益人金額分配：從主頁受益人右邊的「更多」打開（精細微調每位受益人的金額） -->
+    <dialog ref="splitDialogEl" class="dialog split-dialog" @close="onSplitDialogClosed">
+      <div v-if="splitRecord" class="split-shell">
+        <div class="split-head">
+          <div class="split-head-text">
+            <h3 class="split-title">分配金額</h3>
+            <span class="split-sub" :title="splitRecord.fileName">{{ splitRecord.fileName }}</span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-icon split-close"
+            aria-label="關閉"
+            title="關閉"
+            @click="closeSplitDialog"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+              <path d="M6 6l12 12M18 6L6 18" />
+            </svg>
+          </button>
+        </div>
+
+        <!-- 上方一欄：即時顯示各個受益人的金額＋總和對不對 -->
+        <div class="split-summary">
+          <div class="split-pills">
+            <span v-if="!splitSummaryPeople.length" class="split-pill is-zero">尚未選擇受益人</span>
+            <span
+              v-for="p in splitSummaryPeople"
+              :key="p.id"
+              class="split-pill"
+              :class="{ 'is-zero': !(splitValidation.perPerson[p.id] > 0) }"
+            >
+              <span class="split-pill-name">{{ p.name }}</span>
+              <b>{{ formatAmount(splitValidation.perPerson[p.id] ?? 0) }}</b>
+            </span>
+          </div>
+          <div class="split-total-row">
+            <span>已分配 <b>{{ formatAmount(splitValidation.total) }}</b></span>
+            <span class="split-slash">/</span>
+            <span>付款金額 <b>{{ Number(splitRecord.amount) > 0 ? formatAmount(Number(splitRecord.amount)) : '—' }}</b></span>
+            <span class="split-badge" :class="splitStatus.kind">{{ splitStatus.text }}</span>
+          </div>
+        </div>
+
+        <div ref="splitListEl" class="split-body">
+          <div class="split-list-head">
+            <span class="split-list-title">分配明細（{{ splitDraft.length }} 筆）</span>
+            <!-- ＋ 圖示：按一次就新增一列（受益人／金額／內容） -->
+            <button
+              type="button"
+              class="btn btn-icon split-add-btn"
+              aria-label="新增分配"
+              title="新增分配"
+              @click="addSplitRow"
+            >
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                <path d="M12 5v14M5 12h14" />
+              </svg>
+            </button>
+          </div>
+
+          <p v-if="!splitDraft.length" class="split-empty">按右上角 ＋ 新增一筆分配</p>
+
+          <div
+            v-for="(row, idx) in splitDraft"
+            :key="row.id"
+            class="split-row"
+            :class="{
+              'has-error':
+                splitRowInfo.get(row.id) &&
+                !splitRowInfo.get(row.id).valid &&
+                (row.amountText.trim() || row.beneficiaryIds.length),
+            }"
+          >
+            <div class="split-benef">
+              <button
+                type="button"
+                class="split-benef-btn"
+                :class="{
+                  open: row.open,
+                  'is-missing': !row.beneficiaryIds.length && !!row.amountText.trim(),
+                }"
+                :aria-expanded="row.open"
+                :aria-label="`第 ${idx + 1} 筆的受益人（可多選）`"
+                @click="toggleSplitPicker(row)"
+              >
+                <span class="names" :class="{ placeholder: !row.beneficiaryIds.length }">
+                  {{
+                    row.beneficiaryIds.length
+                      ? row.beneficiaryIds.map(splitPersonName).join('、')
+                      : '選擇受益人'
+                  }}
+                </span>
+                <svg class="chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M6 9l6 6 6-6" />
+                </svg>
+              </button>
+            </div>
+
+            <div class="split-amount-wrap">
+              <input
+                v-model="row.amountText"
+                class="input split-amount-input"
+                :class="{
+                  'is-invalid':
+                    splitRowInfo.get(row.id) &&
+                    !splitRowInfo.get(row.id).eval.ok &&
+                    !!row.amountText.trim(),
+                }"
+                type="text"
+                inputmode="text"
+                autocomplete="off"
+                autocapitalize="off"
+                autocorrect="off"
+                spellcheck="false"
+                :maxlength="SPLIT_EXPR_MAX"
+                placeholder="0.00"
+                aria-label="金額（可用 + - * / 括號）"
+                title="金額：可以直接打數字，也可以用 + - * / 與括號計算"
+              />
+              <span
+                v-if="splitShowCalc(row)"
+                class="split-calc"
+                :class="{ 'is-err': splitRowInfo.get(row.id) && !splitRowInfo.get(row.id).eval.ok }"
+              >
+                {{
+                  splitRowInfo.get(row.id)?.eval.ok
+                    ? `= ${formatAmount(splitRowInfo.get(row.id).eval.value)}`
+                    : '格式錯誤'
+                }}
+              </span>
+            </div>
+
+            <div class="split-content-wrap">
+              <input
+                v-model="row.content"
+                class="input split-content-input"
+                type="text"
+                :maxlength="SPLIT_CONTENT_MAX"
+                placeholder="內容（例：午餐）"
+                aria-label="內容"
+              />
+            </div>
+
+            <button
+              type="button"
+              class="btn btn-icon btn-danger split-del"
+              aria-label="刪除這筆分配"
+              title="刪除這筆分配"
+              @click="removeSplitRow(row)"
+            >
+              <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16" />
+                <path d="M9 7V5h6v2" />
+                <path d="M6 7l1 13h10l1-13" />
+                <path d="M10 11v6M14 11v6" />
+              </svg>
+            </button>
+
+            <!-- 受益人下拉（可多選）：點按鈕展開，勾選就會即時更新上方金額 -->
+            <div v-if="row.open" class="split-benef-list">
+              <label
+                v-for="opt in splitRowOptions(row)"
+                :key="opt.id"
+                class="split-check"
+                :class="{ on: row.beneficiaryIds.includes(opt.id) }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="row.beneficiaryIds.includes(opt.id)"
+                  @change="toggleSplitBeneficiary(row, opt.id)"
+                />
+                {{ opt.name }}
+              </label>
+              <span v-if="!splitRowOptions(row).length" class="split-no-option">這筆記錄還沒有受益人</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="split-foot">
+          <button type="button" class="btn" @click="closeSplitDialog">取消</button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            :class="{ 'is-busy': !splitValidation.matches }"
+            :aria-disabled="!splitValidation.matches"
+            title="總和要等於付款金額才能儲存"
+            @click="saveSplits"
+          >
+            完成
+          </button>
         </div>
       </div>
     </dialog>
@@ -6904,10 +7378,11 @@ onUnmounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 8px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  padding: 10px 12px;
+  border: 1px solid #dfe5d9;
+  border-radius: 14px;
+  background: linear-gradient(180deg, #ffffff 0%, #f6f8f3 100%);
+  box-shadow: 0 10px 24px -18px rgba(24, 38, 26, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.9);
 }
 
 .mark-row {
@@ -6926,10 +7401,18 @@ onUnmounted(() => {
 }
 
 .mark-panel-label {
-  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--accent-dark);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 650;
   white-space: nowrap;
+}
+
+.mark-panel-label svg {
+  display: block;
+  flex: none;
 }
 
 .mark-person-select,
@@ -6937,8 +7420,12 @@ onUnmounted(() => {
   width: 100%;
   min-width: 0;
   min-height: 36px;
-  padding: 5px 8px;
+  padding: 5px 10px;
+  border-color: #d5dbcf;
+  border-radius: 10px;
+  background: #fff;
   font-size: 14px;
+  box-shadow: inset 0 1px 2px rgba(24, 38, 26, 0.04);
 }
 
 .mark-text-add {
@@ -6946,17 +7433,38 @@ onUnmounted(() => {
   min-height: 36px;
   padding: 0 10px;
   gap: 5px;
+  border-radius: 10px;
+}
+
+/* 文字框有內容時，加入文字按鈕變成主要色（沒內容時是灰的不能按） */
+.mark-text-add:not(.is-busy) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 3px 8px -2px rgba(47, 111, 78, 0.45);
+}
+
+.mark-text-add:not(.is-busy):hover {
+  border-color: var(--accent-dark);
+  background: var(--accent-dark);
 }
 
 .mark-panel .btn {
   min-height: 36px;
 }
 
-/* 第二行工具列：透明化（1～100）＋放大／縮小／移除（操作目前選取的標記） */
+/* 第二行工具列：透明化（1～100）＋放大／縮小／移除，放在一個內凹的膠囊底上 */
 .mark-row-tools {
   gap: 6px;
-  padding-top: 8px;
-  border-top: 1px solid var(--line);
+  padding: 4px 6px;
+  border: 1px solid #e2e7db;
+  border-radius: 12px;
+  background: #f1f4ed;
+  transition: opacity 0.15s;
+}
+
+.mark-row-tools.is-idle {
+  opacity: 0.62;
 }
 
 .mark-opacity-label {
@@ -6964,9 +7472,10 @@ onUnmounted(() => {
   flex: none;
   align-items: center;
   gap: 4px;
-  color: var(--muted);
+  padding-left: 2px;
+  color: var(--accent-dark);
   font-size: 12.5px;
-  font-weight: 600;
+  font-weight: 650;
   white-space: nowrap;
   cursor: pointer;
 }
@@ -6986,16 +7495,21 @@ onUnmounted(() => {
 }
 
 .mark-opacity-range:disabled {
-  opacity: 0.4;
+  opacity: 0.45;
   cursor: default;
 }
 
 .mark-opacity-num {
   flex: none;
   width: 48px;
-  min-height: 36px;
-  padding: 4px;
+  min-height: 32px;
+  padding: 3px 4px;
+  border-color: #d5dbcf;
+  border-radius: 8px;
+  background: #fff;
+  color: var(--accent-dark);
   font-size: 14px;
+  font-weight: 650;
   text-align: center;
   appearance: textfield;
   -moz-appearance: textfield;
@@ -7009,23 +7523,164 @@ onUnmounted(() => {
 
 .mark-opacity-unit {
   flex: none;
+  margin-left: -3px;
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 12px;
+  font-weight: 600;
 }
 
 .mark-tool-btn {
   flex: none;
-  min-height: 36px;
-  padding: 0 9px;
+  min-height: 32px;
+  padding: 0 8px;
   gap: 4px;
+  border-color: transparent;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: none;
+  color: var(--text);
+  font-size: 13px;
+}
+
+.mark-tool-btn:hover:not(:disabled) {
+  border-color: #d5dbcf;
+  background: #fff;
+}
+
+.mark-tool-btn.btn-danger {
+  color: var(--danger);
+}
+
+.mark-tool-btn.btn-danger:hover:not(:disabled) {
+  border-color: #ecc6c2;
+  background: var(--danger-soft);
+}
+
+/* 第三行：顏色（標記底色／文字顏色，7 色＋自訂色） */
+.mark-row-colors {
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed #dfe5d9;
+  transition: opacity 0.15s;
+}
+
+.mark-row-colors.is-idle {
+  opacity: 0.62;
+}
+
+.mark-color-target {
+  display: inline-flex;
+  flex: none;
+  padding: 2px;
+  border: 1px solid #dfe5d9;
+  border-radius: 999px;
+  background: #eef2ea;
+}
+
+.mark-seg {
+  min-height: 26px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.mark-seg.on {
+  background: #fff;
+  color: var(--accent-dark);
+  box-shadow: 0 1px 3px rgba(24, 38, 26, 0.18);
+}
+
+.mark-swatches {
+  display: flex;
+  flex: 1 1 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mark-swatch {
+  position: relative;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid rgba(24, 38, 26, 0.18);
+  border-radius: 50%;
+  background: var(--sw, #ccc);
+  box-shadow: inset 0 1px 2px rgba(255, 255, 255, 0.35), 0 1px 2px rgba(24, 38, 26, 0.12);
+  cursor: pointer;
+  transition: transform 0.1s, box-shadow 0.12s;
+}
+
+.mark-swatch:hover {
+  transform: scale(1.1);
+}
+
+.mark-swatch.on {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--accent);
+}
+
+.mark-row-colors.is-idle .mark-swatch {
+  cursor: default;
+}
+
+.mark-row-colors.is-idle .mark-swatch:hover {
+  transform: none;
+}
+
+/* 自訂色：彩虹圈＋中間的 ＋；選了自訂色時中間換成目前的顏色 */
+.mark-swatch-custom {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-color: rgba(24, 38, 26, 0.14);
+  background: conic-gradient(from 0deg, #ff5f6d, #ffc371, #47e891, #36c5f0, #7b61ff, #ff5fc8, #ff5f6d);
+  color: #fff;
+}
+
+.mark-swatch-custom svg {
+  position: relative;
+  z-index: 1;
+  filter: drop-shadow(0 1px 1px rgba(0, 0, 0, 0.45));
+  pointer-events: none;
+}
+
+.mark-swatch-custom.is-custom {
+  background: var(--sw, #888);
+  color: #fff;
+}
+
+.mark-swatch-custom.is-busy {
+  pointer-events: none;
+}
+
+.mark-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.mark-color-input:disabled {
+  cursor: default;
 }
 
 /* 桌機版：人物下拉寬一點、面板間距寬一點 */
 @media (min-width: 561px) {
-  .mark-panel {
-    padding: 10px 12px;
-  }
-
   .mark-row-main {
     grid-template-columns: auto minmax(140px, 220px) minmax(0, 1fr) auto;
     gap: 8px 10px;
@@ -7033,15 +7688,22 @@ onUnmounted(() => {
 
   .mark-row-tools {
     gap: 8px;
+    padding: 5px 8px;
+  }
+
+  .mark-swatch {
+    width: 26px;
+    height: 26px;
   }
 }
 
-/* 手機版（含加到主畫面的 PWA）：兩行都擠在同一行、不換行；
+/* 手機版（含加到主畫面的 PWA）：三行都擠在同一行、不換行；
    輸入框字級至少 16px（iOS 才不會自動放大，另有 style.css 全域規則把關） */
 @media (max-width: 560px) {
   .mark-panel {
     padding: 8px;
     gap: 6px;
+    border-radius: 12px;
   }
 
   .mark-row-main,
@@ -7050,7 +7712,13 @@ onUnmounted(() => {
   }
 
   .mark-panel-label {
+    gap: 2px;
     font-size: 12px;
+  }
+
+  .mark-panel-label svg {
+    width: 13px;
+    height: 13px;
   }
 
   .mark-person-select,
@@ -7064,14 +7732,44 @@ onUnmounted(() => {
     min-height: 38px;
   }
 
-  .mark-text-add,
-  .mark-tool-btn {
+  .mark-text-add {
     padding: 0 7px;
   }
 
+  .mark-row-tools {
+    padding: 3px 5px;
+    gap: 4px;
+  }
+
   .mark-opacity-num {
-    width: 42px;
-    padding: 4px 2px;
+    width: 40px;
+    min-height: 34px;
+    padding: 3px 2px;
+  }
+
+  .mark-tool-btn {
+    min-height: 34px;
+    padding: 0 7px;
+  }
+
+  .mark-row-colors {
+    gap: 6px;
+    padding-top: 6px;
+  }
+
+  .mark-seg {
+    min-height: 28px;
+    padding: 0 8px;
+  }
+
+  .mark-swatches {
+    justify-content: space-between;
+    gap: 4px;
+  }
+
+  .mark-swatch {
+    width: 22px;
+    height: 22px;
   }
 }
 
@@ -7118,9 +7816,16 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
-.mark-layer.is-locked .mark {
+/* 鎖定或沒有打開標記模式（is-idle）時，標記只能看：不能點、不能拖、不能縮放 */
+.mark-layer.is-locked .mark,
+.mark-layer.is-idle .mark {
   pointer-events: none;
   cursor: default;
+}
+
+.mark-layer.is-idle .mark *,
+.mark-layer.is-locked .mark * {
+  pointer-events: none;
 }
 
 .mark {
@@ -7138,7 +7843,8 @@ onUnmounted(() => {
   z-index: 2;
 }
 
-/* 標記本體：背景、邊框、文字都在這一層（透明化只套這一層，外框與圓點不跟著變透明） */
+/* 標記本體：背景、邊框、文字都在這一層（透明化只套這一層，外框與圓點不跟著變透明）
+   底色／文字顏色由 App.vue 的 markStyle 用 CSS 變數傳進來（使用者可在顏色列自己改） */
 .mark-body {
   display: inline-flex;
   align-items: center;
@@ -7146,13 +7852,10 @@ onUnmounted(() => {
   padding: 0.32em 0.72em;
   border: 2px solid #fff;
   border-radius: inherit;
+  background: var(--mark-color, #2f6f4e);
+  color: var(--mark-text-color, #ffffff);
   box-shadow: 0 2px 7px rgba(18, 22, 16, 0.32);
   white-space: nowrap;
-}
-
-.mark--person .mark-body {
-  background: var(--mark-color, #2f6f4e);
-  color: #fff;
 }
 
 .mark--text {
@@ -7162,8 +7865,6 @@ onUnmounted(() => {
 .mark--text .mark-body {
   max-width: 11em;
   border-color: #fffdf0;
-  background: #fff7cc;
-  color: #3d3200;
   box-shadow: 0 0 0 1px #d6c264, 0 2px 7px rgba(18, 22, 16, 0.28);
   text-align: center;
   white-space: normal;
@@ -7569,7 +8270,432 @@ onUnmounted(() => {
   }
 
   .viewer.is-annotating .viewer-stage {
-    max-height: 46vh;
+    max-height: 40vh;
+  }
+}
+
+/* ---------- 受益人金額分配對話框（splits） ---------- */
+.split-dialog {
+  width: min(680px, calc(100vw - 20px));
+  padding: 0;
+  overflow: hidden;
+}
+
+.split-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 24px);
+  max-height: calc(100dvh - 24px);
+}
+
+.split-shell {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
+  width: 100%;
+}
+
+.split-head {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 10px;
+  padding: 14px 16px 10px;
+}
+
+.split-head-text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.split-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.split-sub {
+  overflow: hidden;
+  color: var(--muted);
+  font-size: 12px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.split-close {
+  flex: none;
+  padding: 0 9px;
+}
+
+/* 上方一欄：各受益人金額＋總和狀態（不跟著列表捲動） */
+.split-summary {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  background: linear-gradient(180deg, #f8faf6 0%, #f2f5ef 100%);
+}
+
+.split-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.split-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: 1px solid #dbe3d5;
+  border-radius: 999px;
+  background: #fff;
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.split-pill b {
+  color: var(--accent-dark);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.split-pill.is-zero b {
+  color: var(--muted);
+}
+
+.split-total-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.split-total-row b {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.split-slash {
+  opacity: 0.5;
+}
+
+.split-badge {
+  margin-left: auto;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.split-badge.ok {
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+
+.split-badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.split-badge.err {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.split-body {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 0;
+  padding: 12px 16px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.split-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.split-list-title {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.split-add-btn {
+  width: 38px;
+  padding: 0;
+  border-color: var(--accent);
+  border-radius: 11px;
+  background: var(--accent);
+  color: #fff;
+  box-shadow: 0 3px 10px -2px rgba(47, 111, 78, 0.5);
+}
+
+.split-add-btn:hover {
+  border-color: var(--accent-dark);
+  background: var(--accent-dark);
+}
+
+.split-empty {
+  margin: 0;
+  padding: 20px 14px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* 一列分配：手機是「受益人＋金額／內容」兩排，桌機一排 */
+.split-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 112px auto;
+  grid-template-areas:
+    'ben amount del'
+    'content content del'
+    'list list list';
+  align-items: start;
+  gap: 6px 8px;
+  padding: 9px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: var(--shadow-sm);
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.split-row.has-error {
+  border-color: #e6c9b4;
+  box-shadow: 0 0 0 2px rgba(224, 138, 30, 0.08);
+}
+
+@media (min-width: 561px) {
+  .split-row {
+    grid-template-columns: minmax(150px, 210px) 136px minmax(0, 1fr) auto;
+    grid-template-areas:
+      'ben amount content del'
+      'list list list list';
+    gap: 8px;
+    padding: 10px;
+  }
+}
+
+.split-benef {
+  grid-area: ben;
+  min-width: 0;
+}
+
+.split-benef-btn {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: #fff;
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, box-shadow 0.14s;
+}
+
+.split-benef-btn:hover {
+  border-color: var(--muted);
+}
+
+.split-benef-btn.open {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.split-benef-btn.is-missing {
+  border-color: var(--warn);
+  box-shadow: 0 0 0 2px var(--warn-soft);
+}
+
+.split-benef-btn .names {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.split-benef-btn .names.placeholder {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.split-benef-btn .chev {
+  flex: none;
+  color: var(--muted);
+  transition: transform 0.15s;
+}
+
+.split-benef-btn.open .chev {
+  transform: rotate(180deg);
+}
+
+.split-amount-wrap {
+  display: flex;
+  grid-area: amount;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.split-amount-input {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 9px;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.split-amount-input.is-invalid {
+  border-color: var(--danger);
+  box-shadow: 0 0 0 2px var(--danger-soft);
+}
+
+.split-calc {
+  overflow: hidden;
+  padding-left: 2px;
+  color: var(--accent-dark);
+  font-size: 11.5px;
+  font-weight: 650;
+  line-height: 1.25;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.split-calc.is-err {
+  color: var(--danger);
+}
+
+.split-content-wrap {
+  grid-area: content;
+  min-width: 0;
+}
+
+.split-content-input {
+  width: 100%;
+  min-height: 38px;
+  padding: 6px 9px;
+  font-size: 14px;
+}
+
+.split-del {
+  grid-area: del;
+  align-self: center;
+  width: 36px;
+  min-height: 36px;
+  padding: 0;
+}
+
+/* 受益人下拉（可多選）：展開在列的下方，勾選即時更新 */
+.split-benef-list {
+  display: flex;
+  grid-area: list;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.split-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 32px;
+  padding: 4px 10px 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 13px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.split-check input {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.split-check.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-weight: 600;
+}
+
+.split-no-option {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.split-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 10px 16px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.split-foot .btn {
+  min-width: 86px;
+}
+
+@media (max-width: 560px) {
+  .split-head {
+    padding: 12px 12px 8px;
+  }
+
+  .split-summary {
+    padding: 9px 12px;
+  }
+
+  .split-body {
+    padding: 10px 12px;
+  }
+
+  .split-foot {
+    padding: 9px 12px 12px;
+  }
+
+  .split-amount-input,
+  .split-content-input {
+    font-size: 16px;
+  }
+
+  .split-del {
+    width: 38px;
+    min-height: 38px;
   }
 }
 </style>
