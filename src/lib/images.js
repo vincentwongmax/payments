@@ -6,8 +6,12 @@
  * 注意：主要圖片的檔名一律用「記錄的檔名」，換縮圖不會把記錄改名。
  */
 import { uid } from './util.js'
+import { normalizeMarks } from './marks.js'
 
 export const MAIN_ID = 'main'
+
+/* 標記跟著圖片走：換縮圖／刪圖片時，標記要跟著那一張圖一起搬（不要共用同一個陣列） */
+const cloneMarks = (marks) => normalizeMarks(marks).map((m) => ({ ...m }))
 
 /* 圖片本身的欄位（不含檔名與 id） */
 const fields = (source) => ({
@@ -16,6 +20,7 @@ const fields = (source) => ({
   hash: source?.hash ?? '',
   fileTime: source?.fileTime ?? 0,
   fileTimeSource: source?.fileTimeSource ?? 'file',
+  marks: cloneMarks(source?.marks),
 })
 
 const asExtra = (source) => ({

@@ -79,6 +79,23 @@ import {
   recordImages,
   removeImage,
 } from '../src/lib/images.js'
+import {
+  createPersonMark,
+  createTextMark,
+  MARK_COLORS,
+  MARK_TEXT_MAX,
+  markColorFor,
+  markLabel,
+  MAX_MARK_SCALE,
+  MIN_MARK_SCALE,
+  moveMarkBy,
+  normalizeMark,
+  normalizeMarks,
+  PERSON_MARK,
+  scaleMarkByFactor,
+  scaleMarkFromDistance,
+  TEXT_MARK,
+} from '../src/lib/marks.js'
 
 /* ---------- 建立一張帶 EXIF 的假 JPEG ---------- */
 function buildJpeg({ ifdDateTime, originalDateTime }) {
@@ -515,6 +532,51 @@ assert.equal(legacy.records[0].locked, false)
 assert.equal(legacy.records[0].amountChooserOff, false)
 /* 舊備份沒有 images 欄位 → 空的附加圖片，不會壞掉 */
 assert.deepEqual(legacy.records[0].extraImages, [])
+/* 舊備份沒有 marks 欄位 → 空陣列，不會壞掉 */
+assert.deepEqual(legacy.records[0].marks, [])
+
+/* ---------- 看圖標記（人物／文字）也要跟著備份來回 ---------- */
+const marksBackup = await toBackup(
+  [
+    {
+      name: '標記',
+      defaultCurrency: '',
+      persons: personList,
+      records: [
+        {
+          ...makeRecord({ id: 'r-mark', hash: 'h-mark' }),
+          marks: [
+            createPersonMark(personList[1], 0.2, 0.3, 'mk1'),
+            createTextMark('買單', 0.6, 0.7, 'mk2'),
+          ],
+          extraImages: [
+            {
+              id: 'e1',
+              file: { tag: 'E1' },
+              fileName: 'm-2.png',
+              hash: 'h-e1',
+              fileTime: 1,
+              fileTimeSource: 'file',
+              marks: [createTextMark('附加圖上的字', 0.4, 0.5, 'mk3')],
+            },
+          ],
+        },
+      ],
+    },
+  ],
+  encode,
+)
+assert.equal(marksBackup.sheets[0].records[0].marks.length, 2, '主要圖片的標記要寫進備份')
+assert.equal(marksBackup.sheets[0].records[0].images[0].marks[0].id, 'mk3', '附加圖片的標記也要寫進備份')
+const marksRestored = await fromBackup(marksBackup, decode)
+assert.deepEqual(
+  marksRestored.records[0].marks.map((m) => m.id),
+  ['mk1', 'mk2'],
+  '匯入後主要圖片的標記還在',
+)
+assert.equal(marksRestored.records[0].marks[0].personName, '小明')
+assert.equal(marksRestored.records[0].marks[0].x, 0.2)
+assert.equal(marksRestored.records[0].extraImages[0].marks[0].text, '附加圖上的字', '匯入後附加圖片的標記還在')
 
 /* ---------- 分頁 ---------- */
 assert.equal(cleanSheetName('  日常  '), '日常')
@@ -1193,6 +1255,111 @@ assert.equal(findImageOwner(ownerList, 'h-e1').imageId, 'e1')
 assert.equal(findImageOwner(ownerList, 'h-e1').record.fileName, 'IMG_1.PNG')
 assert.equal(findImageOwner(ownerList, 'nope'), null)
 assert.equal(findImageOwner(ownerList, ''), null)
+
+/* ---------- 看圖標記：位置用相對座標、大小用倍率 ---------- */
+const personA = { id: 'p-a', name: 'Vincent' }
+const pm = createPersonMark(personA, 0.25, 0.75)
+assert.equal(pm.kind, PERSON_MARK)
+assert.equal(pm.personId, 'p-a')
+assert.equal(pm.personName, 'Vincent')
+assert.equal(pm.x, 0.25)
+assert.equal(pm.y, 0.75)
+assert.equal(pm.scale, 1)
+assert.equal(pm.color, markColorFor('p-a'))
+assert.ok(MARK_COLORS.includes(pm.color))
+assert.equal(markColorFor('p-a'), markColorFor('p-a'), '同一個人物永遠同一個顏色')
+assert.equal(markLabel(pm, [personA]), 'Vincent')
+assert.equal(markLabel(pm, []), 'Vincent', '人物不在清單裡就用當時記下的名字')
+assert.equal(markLabel(pm, [{ id: 'p-a', name: 'Vincent W' }]), 'Vincent W', '人物改名後標記跟著顯示新名字')
+
+const tm = createTextMark('  晚餐 AA  ', 0.5, 0.5)
+assert.equal(tm.kind, TEXT_MARK)
+assert.equal(tm.text, '晚餐 AA')
+assert.equal(markLabel(tm, []), '晚餐 AA')
+assert.equal(createTextMark('   ', 0.5, 0.5), null, '空白文字不能加')
+assert.equal(createTextMark('x'.repeat(100), 0.5, 0.5).text.length, MARK_TEXT_MAX, '文字太長會截短')
+
+/* 位置一定在圖片範圍內（0～1），倍率限制在 0.5～6 */
+const clampedMark = normalizeMark({
+  id: 'm1',
+  kind: 'person',
+  personId: 'p-a',
+  personName: 'Vincent',
+  x: 1.8,
+  y: -0.4,
+  scale: 99,
+})
+assert.equal(clampedMark.x, 1)
+assert.equal(clampedMark.y, 0)
+assert.equal(clampedMark.scale, MAX_MARK_SCALE)
+assert.equal(normalizeMark({ kind: 'person', personId: 'p-a', scale: 0.01 }).scale, MIN_MARK_SCALE)
+assert.equal(normalizeMark({ kind: 'nope' }), null)
+assert.equal(normalizeMark({ kind: 'text', text: '' }), null)
+assert.equal(normalizeMark({ kind: 'person' }), null, '人物標記一定要有 id 或名字')
+assert.equal(normalizeMark({ kind: 'text', text: 'ok', x: 'abc', y: null }).x, 0.5, '壞座標回到圖片中央')
+assert.deepEqual(normalizeMarks(null), [])
+assert.deepEqual(normalizeMarks([null, 1, 'x']), [])
+const dedupedMarks = normalizeMarks([
+  { id: 'dup', kind: 'text', text: 'A', x: 0.1, y: 0.1 },
+  { id: 'dup', kind: 'text', text: 'B', x: 0.2, y: 0.2 },
+])
+assert.equal(dedupedMarks.length, 2)
+assert.notEqual(dedupedMarks[0].id, dedupedMarks[1].id, '重複的 id 要重新編一個')
+
+/* 拖曳移動：位移換成相對座標，拖出圖片外會被擋在邊緣 */
+const moving = createPersonMark(personA, 0.5, 0.5)
+moveMarkBy(moving, 0.5, 0.5, 100, -50, 400, 200)
+assert.equal(moving.x, 0.75)
+assert.equal(moving.y, 0.25)
+moveMarkBy(moving, 0.5, 0.5, 9999, 9999, 400, 200)
+assert.equal(moving.x, 1)
+assert.equal(moving.y, 1)
+assert.equal(moveMarkBy(moving, 0.5, 0.5, 10, 10, 0, 0).x, 1, '寬高是 0 就不動')
+
+/* 縮放：按鈕倍率與拖圓點的距離比例 */
+const sizing = createTextMark('放大我', 0.5, 0.5)
+scaleMarkByFactor(sizing, 1.15)
+assert.equal(sizing.scale, 1.15)
+scaleMarkByFactor(sizing, 100)
+assert.equal(sizing.scale, MAX_MARK_SCALE)
+scaleMarkByFactor(sizing, 0.0001)
+assert.equal(sizing.scale, MIN_MARK_SCALE)
+sizing.scale = 1
+scaleMarkFromDistance(sizing, 1, 40, 80)
+assert.equal(sizing.scale, 2)
+scaleMarkFromDistance(sizing, 1, 40, 20)
+assert.equal(sizing.scale, 0.5)
+assert.equal(scaleMarkFromDistance(sizing, 1, 0, 50).scale, 0.5, '起始距離是 0 就不動')
+
+/* 標記跟著圖片走：換縮圖／刪圖片時，標記跟著那一張圖一起搬，不會留在別張圖上 */
+const marksRec = {
+  fileName: 'm.png',
+  file: { tag: 'M' },
+  url: 'blob:main',
+  hash: 'hm',
+  marks: [createPersonMark(personA, 0.2, 0.3, 'mark-main')],
+  extraImages: [
+    {
+      id: 'e1',
+      file: { tag: 'E1' },
+      url: 'blob:e1',
+      fileName: 'm-2.png',
+      hash: 'he1',
+      marks: [createTextMark('第二張', 0.6, 0.6, 'mark-e1')],
+    },
+  ],
+}
+assert.equal(recordImages(marksRec)[0].marks[0].id, 'mark-main')
+assert.equal(recordImages(marksRec)[1].marks[0].text, '第二張')
+const promotedMarks = promoteImage(marksRec, 'e1')
+assert.equal(promotedMarks.main.marks[0].id, 'mark-e1', '換成主要圖片後，標記跟著那張圖')
+assert.equal(promotedMarks.extras[0].marks[0].id, 'mark-main')
+assert.notEqual(promotedMarks.main.marks, marksRec.extraImages[0].marks, '標記陣列是複製的，不要共用')
+assert.equal(marksRec.marks[0].id, 'mark-main', '不要改到原本的 record')
+const removedMarks = removeImage(marksRec, 'main')
+assert.equal(removedMarks.main.marks[0].id, 'mark-e1', '刪掉主要圖片後，遞補的那張帶著自己的標記')
+const removedAllMarks = removeImage({ ...marksRec, extraImages: [] }, 'main')
+assert.deepEqual(removedAllMarks.main.marks, [], '圖片都刪光，標記也一起清空')
 
 /* ---------- 分享連結：生成的內容要能被自己解析回來 ---------- */
 const madeQuery = buildShareQuery({

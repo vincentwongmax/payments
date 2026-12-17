@@ -15,6 +15,18 @@ import {
   recordImages,
   removeImage,
 } from './lib/images.js'
+import {
+  createPersonMark,
+  createTextMark,
+  MARK_TEXT_MAX,
+  markColorFor,
+  markLabel,
+  moveMarkBy,
+  normalizeMarks,
+  PERSON_MARK,
+  scaleMarkByFactor,
+  scaleMarkFromDistance,
+} from './lib/marks.js'
 import { mergeParsed, parsePaymentText, pickDate, pickDefaultAmount, preloadOcr, recognizePasses } from './lib/ocr.js'
 /* 對話框統一走 src/lib/dialog.js（SweetAlert2，樣式在 style.css） */
 import { askChecklist, askConfirm, askText, askTextWithList, pickFromList, warn } from './lib/dialog.js'
@@ -405,6 +417,21 @@ async function mergeInto() {
     r.beneficiaryIds = [...new Set(r.beneficiaryIds.map((id) => (id === source.id ? target.id : id)))]
   })
 
+  /* 看圖上的「人物標記」也要跟著換成合併後的人物（名字與顏色一起更新） */
+  const remapMarks = (marks) => {
+    for (const m of marks ?? []) {
+      if (m.kind === PERSON_MARK && m.personId === source.id) {
+        m.personId = target.id
+        m.personName = target.name
+        m.color = markColorFor(target.id)
+      }
+    }
+  }
+  records.value.forEach((r) => {
+    remapMarks(r.marks)
+    for (const img of r.extraImages ?? []) remapMarks(img.marks)
+  })
+
   /* 被合併的名字與它的別名，全部變成目標人物的別名 */
   addAlias(target, source.name)
   for (const alias of source.aliases ?? []) addAlias(target, alias)
@@ -487,6 +514,8 @@ function baseRecord() {
     amountChooserOff: false,
     /* 同一個記錄的其他圖片（主要圖片在 file／url，這裡放後期補上的） */
     extraImages: [],
+    /* 看圖標記（主要圖片用的；附加圖片的標記放在各自的 extraImages[i].marks） */
+    marks: [],
     payerId: defaultPayerId.value,
     beneficiaryIds: [],
     note: '',
@@ -2267,6 +2296,7 @@ async function attachImage(record, input) {
           hash: item.hash,
           fileTime: item.time.ms,
           fileTimeSource: item.time.source,
+          marks: [],
         })),
       ]
     }
@@ -2432,12 +2462,68 @@ const viewerMsg = ref('')
 const viewingImages = computed(() => recordImages(viewing.value))
 const currentImage = computed(() => viewingImages.value[viewIndex.value] ?? viewingImages.value[0] ?? null)
 
+/* ---------- 看圖標記（人物標記／文字標記） ----------
+ * 標記存在「那一張圖片」自己的 marks 陣列：主要圖片在 record.marks，
+ * 附加圖片在 extraImages[i].marks。位置用圖片相對座標（0～1）、大小用倍率，
+ * 所以縮放、關掉再打開、重新整理都不會移位，而且隨時可以再移動／縮放。
+ */
+const stageEl = ref(null)
+const canvasEl = ref(null)
+const markInputEl = ref(null)
+const markPanelOpen = ref(false)
+/* 下拉選單選中的人物：非空＝點圖片就會放這個人物的標記 */
+const markPersonId = ref('')
+const markText = ref('')
+const selectedMarkId = ref('')
+const draggingMarkId = ref('')
+
+/* 目前這張圖片真正的 marks 陣列（直接指向記錄裡的資料，改了就會存回本機） */
+const currentMarks = computed(() => {
+  const record = viewing.value
+  const image = currentImage.value
+  if (!record || !image) return []
+  if (image.isMain) return record.marks ?? []
+  return (record.extraImages ?? []).find((img) => img.id === image.id)?.marks ?? []
+})
+
+const markPerson = computed(() => persons.value.find((p) => p.id === markPersonId.value) ?? null)
+/* 正在「選好人物、等使用者點圖片」的放標記狀態 */
+const markPlacing = computed(() => markPanelOpen.value && !!markPerson.value && !viewing.value?.locked)
+
+const markPanelHint = computed(() => {
+  if (markPerson.value) {
+    return `點圖片任意位置就能放「${markPerson.value.name}」的標記（可以連續放）；點標記可移動，拖右下角圓點或按 − ＋ 縮放。`
+  }
+  if (!persons.value.length) return '還沒有人物，請先回主畫面新增人物；也可以直接輸入文字按「加入文字」。'
+  return '先選人物再點圖片放標記；也可以直接輸入文字按「加入文字」。'
+})
+
+/** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
+function ensureMarks(record) {
+  if (!record) return
+  if (!Array.isArray(record.marks)) record.marks = []
+  for (const img of record.extraImages ?? []) {
+    if (!Array.isArray(img.marks)) img.marks = []
+  }
+}
+
+/** 每次打開／關掉看圖、換圖片時，把標記的操作狀態清乾淨（標記本身不會動） */
+function resetMarkUi(record = viewing.value) {
+  endMarkDrag()
+  ensureMarks(record)
+  markPanelOpen.value = false
+  markPersonId.value = ''
+  markText.value = ''
+  selectedMarkId.value = ''
+}
+
 function openViewer(record) {
   if (!record.url) return
   viewing.value = record
   viewIndex.value = 0
   viewerMsg.value = ''
   zoom.value = 1
+  resetMarkUi(record)
   nextTick(() => viewerEl.value.showModal())
 }
 
@@ -2445,10 +2531,19 @@ function closeViewer() {
   viewerEl.value?.close()
 }
 
+/* 看圖關掉（按關閉、按 Esc、手機點圖…都走這裡）：清狀態並確保標記已寫進本機 */
+function onViewerClosed() {
+  resetMarkUi()
+  viewing.value = null
+  persist()
+}
+
 /* 換上一張／下一張（繞回去） */
 function stepImage(delta) {
   const total = viewingImages.value.length
   if (total < 2) return
+  endMarkDrag()
+  selectedMarkId.value = ''
   viewIndex.value = (viewIndex.value + delta + total) % total
   viewerMsg.value = ''
 }
@@ -2464,10 +2559,12 @@ function setViewerImageAsMain() {
   record.hash = main.hash
   record.fileTime = main.fileTime
   record.fileTimeSource = main.fileTimeSource
+  record.marks = main.marks
   record.extraImages = extras
   /* 主要圖片換人了 → 用新的一張重新辨識金額與時間（自己填過的內容不覆蓋） */
   markPendingOcr(record)
   viewIndex.value = 0
+  selectedMarkId.value = ''
   viewerMsg.value = '已設為縮圖，並重新辨識這一張的金額與時間'
   runOcr()
 }
@@ -2504,6 +2601,7 @@ async function deleteViewerImage() {
   record.hash = main.hash
   record.fileTime = main.fileTime
   record.fileTimeSource = main.fileTimeSource
+  record.marks = main.marks
   record.extraImages = extras
   revoke(removed?.url)
   /* 刪掉的是主要圖片而且還有別的圖片 → 新的主要圖片要重新辨識 */
@@ -2522,6 +2620,7 @@ function reopenViewer(record, index = 0) {
   viewIndex.value = Math.max(0, Math.min(index, recordImages(record).length - 1))
   zoom.value = 1
   viewerMsg.value = ''
+  resetMarkUi(record)
   nextTick(() => viewerEl.value?.showModal())
 }
 
@@ -2587,6 +2686,7 @@ async function addViewerFiles(record, files) {
         hash,
         fileTime: time.ms,
         fileTimeSource: time.source,
+        marks: [],
       })
     } catch (e) {
       notices.push(`${file.name}：${e?.message ?? e}`)
@@ -2606,6 +2706,233 @@ function pasteViewerImages() {
   const record = viewing.value
   if (!record || record.locked) return
   pasteImages(record)
+}
+
+/* ---------- 看圖標記：按鈕、放標記、移動、縮放、刪除 ---------- */
+function toggleMarkPanel() {
+  if (viewing.value?.locked) return
+  markPanelOpen.value = !markPanelOpen.value
+  if (!markPanelOpen.value) {
+    markPersonId.value = ''
+    markText.value = ''
+    selectedMarkId.value = ''
+  }
+}
+
+const markLabelOf = (mark) => markLabel(mark, persons.value)
+
+function markAria(mark) {
+  const kind = mark.kind === PERSON_MARK ? '人物標記' : '文字標記'
+  return `${kind}：${markLabelOf(mark)}`
+}
+
+/* 標記的位置（圖片相對座標）與大小（倍率）→ 實際樣式 */
+function markStyle(mark) {
+  const scale = mark.scale || 1
+  return {
+    left: `${mark.x * 100}%`,
+    top: `${mark.y * 100}%`,
+    '--mark-color':
+      mark.kind === PERSON_MARK ? mark.color || markColorFor(mark.personId) : undefined,
+    fontSize: `${Math.round(15 * scale * 100) / 100}px`,
+  }
+}
+
+/* 工具列預設在標記上方；太靠上就換到下面，太靠左右就對齊那一邊，不會被切掉 */
+function markToolClass(mark) {
+  return {
+    'is-below': mark.y < 0.14,
+    'is-left': mark.x < 0.18,
+    'is-right': mark.x > 0.82,
+  }
+}
+
+/* 右下角的縮放圓點：太靠右／下就翻到另一邊，才不會被圖片邊緣切掉 */
+function markResizeClass(mark) {
+  return {
+    'is-left': mark.x > 0.92,
+    'is-top': mark.y > 0.92,
+  }
+}
+
+/* 點圖片：正在放人物標記 → 放一個；否則點空白處取消選取（面板開著時不要誤關看圖） */
+function onCanvasClick(event) {
+  if (!viewing.value) return
+  if (markPlacing.value) {
+    placePersonMarkAt(event)
+    return
+  }
+  if (selectedMarkId.value) {
+    selectedMarkId.value = ''
+    return
+  }
+  if (markPanelOpen.value) return
+  onViewerImageClick()
+}
+
+function placePersonMarkAt(event) {
+  const person = markPerson.value
+  const canvas = canvasEl.value
+  if (!person || !canvas) return
+  const rect = canvas.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const mark = createPersonMark(
+    person,
+    (event.clientX - rect.left) / rect.width,
+    (event.clientY - rect.top) / rect.height,
+  )
+  if (!mark) return
+  currentMarks.value.push(mark)
+  selectedMarkId.value = mark.id
+}
+
+/* 文字標記先放在「現在看得到的畫面中央」；連續加的時候會錯開，不會疊在一起 */
+function nextTextPosition() {
+  const stage = stageEl.value
+  const canvas = canvasEl.value
+  let x = 0.5
+  let y = 0.5
+  if (stage && canvas) {
+    const sr = stage.getBoundingClientRect()
+    const cr = canvas.getBoundingClientRect()
+    if (cr.width > 0 && cr.height > 0) {
+      x = (sr.left + stage.clientWidth / 2 - cr.left) / cr.width
+      y = (sr.top + stage.clientHeight / 2 - cr.top) / cr.height
+    }
+  }
+  x = Math.min(0.92, Math.max(0.08, x))
+  y = Math.min(0.92, Math.max(0.08, y))
+  const marks = currentMarks.value
+  for (let i = 0; i < 12; i++) {
+    const clash = marks.some((m) => Math.abs(m.x - x) < 0.04 && Math.abs(m.y - y) < 0.04)
+    if (!clash) break
+    y = y + 0.07 <= 0.92 ? y + 0.07 : 0.08
+    x = x + 0.04 <= 0.92 ? x + 0.04 : 0.08
+  }
+  return { x, y }
+}
+
+function addTextMark() {
+  const record = viewing.value
+  const text = markText.value.trim()
+  if (!record || record.locked || !text) return
+  const pos = nextTextPosition()
+  const mark = createTextMark(text, pos.x, pos.y)
+  if (!mark) return
+  currentMarks.value.push(mark)
+  selectedMarkId.value = mark.id
+  markText.value = ''
+  markInputEl.value?.blur?.()
+}
+
+function scaleMarkBy(mark, factor) {
+  if (viewing.value?.locked) return
+  scaleMarkByFactor(mark, factor)
+}
+
+function removeMark(mark) {
+  if (viewing.value?.locked) return
+  const list = currentMarks.value
+  const at = list.findIndex((m) => m.id === mark.id)
+  if (at >= 0) list.splice(at, 1)
+  if (selectedMarkId.value === mark.id) selectedMarkId.value = ''
+  if (draggingMarkId.value === mark.id) endMarkDrag()
+}
+
+/* 拖曳移動與拖圓點縮放：用 Pointer Events，滑鼠與觸控都同一套 */
+let markDrag = null
+
+function onMarkPointerMove(event) {
+  const s = markDrag
+  if (!s || event.pointerId !== s.pointerId) return
+  const canvas = canvasEl.value
+  if (!canvas) return
+  const rect = canvas.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  if (s.mode === 'move') {
+    moveMarkBy(
+      s.mark,
+      s.startX,
+      s.startY,
+      event.clientX - s.clientX,
+      event.clientY - s.clientY,
+      rect.width,
+      rect.height,
+    )
+  } else {
+    const cx = rect.left + s.mark.x * rect.width
+    const cy = rect.top + s.mark.y * rect.height
+    const dist = Math.hypot(event.clientX - cx, event.clientY - cy)
+    scaleMarkFromDistance(s.mark, s.startScale, s.startDist, dist)
+  }
+}
+
+function onMarkPointerEnd(event) {
+  if (!markDrag || (event && event.pointerId !== markDrag.pointerId)) return
+  endMarkDrag()
+}
+
+function endMarkDrag() {
+  markDrag = null
+  draggingMarkId.value = ''
+  window.removeEventListener('pointermove', onMarkPointerMove)
+  window.removeEventListener('pointerup', onMarkPointerEnd)
+  window.removeEventListener('pointercancel', onMarkPointerEnd)
+}
+
+function beginMarkDrag(state, event) {
+  endMarkDrag()
+  markDrag = { ...state, pointerId: event.pointerId }
+  draggingMarkId.value = state.mark.id
+  window.addEventListener('pointermove', onMarkPointerMove)
+  window.addEventListener('pointerup', onMarkPointerEnd)
+  window.addEventListener('pointercancel', onMarkPointerEnd)
+}
+
+function startMarkDrag(event, mark) {
+  if (viewing.value?.locked) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  event.stopPropagation()
+  event.preventDefault()
+  selectedMarkId.value = mark.id
+  try {
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  } catch {
+    /* 抓不到就算了，window 的監聽還是收得到 */
+  }
+  beginMarkDrag(
+    {
+      mode: 'move',
+      mark,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      startX: mark.x,
+      startY: mark.y,
+    },
+    event,
+  )
+}
+
+function startMarkResize(event, mark) {
+  if (viewing.value?.locked) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
+  event.stopPropagation()
+  event.preventDefault()
+  const canvas = canvasEl.value
+  if (!canvas) return
+  const rect = canvas.getBoundingClientRect()
+  if (!rect.width || !rect.height) return
+  const cx = rect.left + mark.x * rect.width
+  const cy = rect.top + mark.y * rect.height
+  const startDist = Math.hypot(event.clientX - cx, event.clientY - cy)
+  if (startDist < 6) return
+  selectedMarkId.value = mark.id
+  try {
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  } catch {
+    /* 同上 */
+  }
+  beginMarkDrag({ mode: 'resize', mark, startScale: mark.scale || 1, startDist }, event)
 }
 
 const zoomBy = (factor) => {
@@ -2813,7 +3140,21 @@ function applyImport(incoming, decisions, sourceName) {
   persons.value = nextPersons
 
   const { added, skipped } = mergeRecords(records.value, remapRecords(incoming.records, idMap))
+  /* 匯入的看圖標記：對齊後的人物 id 跟本地不一樣，要一起換過去 */
+  const remapMarksToPersons = (marks) => {
+    for (const m of marks ?? []) {
+      if (m.kind !== PERSON_MARK) continue
+      const mapped = idMap.get(m.personId)
+      if (!mapped || mapped === m.personId) continue
+      m.personId = mapped
+      const hit = nextPersons.find((p) => p.id === mapped)
+      if (hit) m.personName = hit.name
+      m.color = markColorFor(mapped)
+    }
+  }
   for (const r of added) {
+    remapMarksToPersons(r.marks)
+    for (const img of r.extraImages ?? []) remapMarksToPersons(img.marks)
     records.value.push({
       ...r,
       seq: nextSeq(),
@@ -3227,7 +3568,10 @@ function serializeRecord(r) {
       hash: img.hash ?? '',
       fileTime: img.fileTime ?? 0,
       fileTimeSource: img.fileTimeSource ?? 'file',
+      marks: normalizeMarks(img.marks).map((m) => ({ ...m })),
     })),
+    /* 看圖標記（主要圖片的）：跟著記錄一起存 */
+    marks: normalizeMarks(r.marks).map((m) => ({ ...m })),
     payerId: r.payerId,
     beneficiaryIds: [...r.beneficiaryIds],
     /* 人物名字的快照：人物不見時才有辦法把他補回來（見 lib/persons.js） */
@@ -3271,6 +3615,7 @@ async function persist() {
               hash: img.hash ?? '',
               fileTime: img.fileTime ?? 0,
               fileTimeSource: img.fileTimeSource ?? 'file',
+              marks: normalizeMarks(img.marks).map((m) => ({ ...m })),
               ...(await fileToStored(img.file)),
             })
           }
@@ -3463,7 +3808,12 @@ function applySheetData(recs, ps) {
         .map((img) => {
           const extraFile = storedToFile({ ...img, fileName: `${r.fileName}-${img.id}` })
           return extraFile
-            ? { ...img, file: extraFile, url: URL.createObjectURL(extraFile) }
+            ? {
+                ...img,
+                marks: normalizeMarks(img.marks),
+                file: extraFile,
+                url: URL.createObjectURL(extraFile),
+              }
             : null
         })
         .filter(Boolean)
@@ -3473,6 +3823,7 @@ function applySheetData(recs, ps) {
         file,
         url: file ? URL.createObjectURL(file) : '',
         extraImages,
+        marks: normalizeMarks(r.marks),
         ocrStatus: r.ocrStatus === 'running' ? 'pending' : r.ocrStatus,
       }
     })
@@ -4873,7 +5224,12 @@ onUnmounted(() => {
       </div>
     </dialog>
 
-    <dialog ref="viewerEl" class="dialog viewer" @close="viewing = null">
+    <dialog
+      ref="viewerEl"
+      class="dialog viewer"
+      :class="{ 'is-annotating': markPanelOpen }"
+      @close="onViewerClosed"
+    >
       <div v-if="viewing" class="viewer-body">
         <div class="viewer-bar">
           <span class="file" :title="currentImage?.fileName || viewing.fileName">
@@ -4888,6 +5244,23 @@ onUnmounted(() => {
           <!-- 手機版：百分比放在日期右邊；桌機版這顆隱藏，用下面群組裡那顆 -->
           <span class="zoom-value only-rwd">{{ Math.round(zoom * 100) }}%</span>
           <span class="spacer" />
+          <!-- 標記按鈕：在縮放按鈕的左手邊（桌機版在這一排，手機版在下面那一排） -->
+          <button
+            v-if="!viewing.locked"
+            type="button"
+            class="btn btn-icon mark-toggle"
+            :class="{ 'is-active': markPanelOpen }"
+            :aria-expanded="markPanelOpen"
+            :aria-pressed="markPanelOpen"
+            aria-label="標記"
+            title="標記：選人物後在圖片上放標記，或加入文字"
+            @click="toggleMarkPanel"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 21s7-5.4 7-11a7 7 0 1 0-14 0c0 5.6 7 11 7 11z" />
+              <circle cx="12" cy="10" r="2.5" />
+            </svg>
+          </button>
           <span class="zoom-group">
             <!-- 桌機版：百分比放在「縮小」左邊 -->
             <span class="zoom-value">{{ Math.round(zoom * 100) }}%</span>
@@ -4986,23 +5359,153 @@ onUnmounted(() => {
           />
         </div>
 
+        <!-- 標記面板：按了「標記」按鈕才出現（人物下拉選單＋輸入其他文字） -->
+        <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
+          <label class="mark-panel-label" for="mark-person-select">標記人物</label>
+          <select
+            id="mark-person-select"
+            v-model="markPersonId"
+            class="input mark-person-select"
+            :disabled="!persons.length"
+            aria-label="選擇標記的人物"
+          >
+            <option value="">{{ persons.length ? '選擇人物…' : '尚無人物，請先到主畫面新增' }}</option>
+            <option v-for="p in persons" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+          <input
+            ref="markInputEl"
+            v-model="markText"
+            class="input mark-text-input"
+            type="text"
+            :maxlength="MARK_TEXT_MAX"
+            placeholder="或輸入其他文字…"
+            aria-label="其他文字"
+            @keydown.enter.prevent="addTextMark"
+          />
+          <button
+            type="button"
+            class="btn btn-icon mark-text-add"
+            :class="{ 'is-busy': !markText.trim() }"
+            :aria-disabled="!markText.trim()"
+            @click="addTextMark"
+          >
+            加入文字
+          </button>
+          <p class="mark-panel-hint">{{ markPanelHint }}</p>
+        </div>
+
         <p v-if="viewerMsg" class="viewer-msg">{{ viewerMsg }}</p>
 
-        <div class="viewer-stage" @wheel.ctrl.prevent="zoomBy($event.deltaY < 0 ? 1.1 : 1 / 1.1)">
-          <img
+        <div ref="stageEl" class="viewer-stage" @wheel.ctrl.prevent="zoomBy($event.deltaY < 0 ? 1.1 : 1 / 1.1)">
+          <div
             v-if="currentImage"
-            :src="currentImage.url"
-            :alt="currentImage.fileName"
+            ref="canvasEl"
+            class="viewer-canvas"
+            :class="{ 'is-placing': markPlacing }"
             :style="{ width: `${zoom * 100}%` }"
-            @click="onViewerImageClick"
-          />
+            @click="onCanvasClick"
+          >
+            <img :src="currentImage.url" :alt="currentImage.fileName" draggable="false" />
+            <!-- 標記圖層：位置用圖片相對座標（%），所以縮放時會跟著圖片上的同一個點 -->
+            <div class="mark-layer" :class="{ 'is-locked': viewing.locked }">
+              <div
+                v-for="mark in currentMarks"
+                :key="mark.id"
+                class="mark"
+                :class="[
+                  `mark--${mark.kind}`,
+                  {
+                    'is-selected': mark.id === selectedMarkId,
+                    'is-dragging': mark.id === draggingMarkId,
+                  },
+                ]"
+                :style="markStyle(mark)"
+                :data-mark-id="mark.id"
+                :data-mark-kind="mark.kind"
+                :data-mark-x="mark.x"
+                :data-mark-y="mark.y"
+                :data-mark-scale="mark.scale"
+                role="button"
+                tabindex="0"
+                :aria-label="markAria(mark)"
+                :aria-pressed="mark.id === selectedMarkId"
+                @pointerdown="startMarkDrag($event, mark)"
+                @click.stop
+                @keydown.enter.prevent="selectedMarkId = mark.id"
+                @keydown.space.prevent="selectedMarkId = mark.id"
+                @keydown.delete.prevent="removeMark(mark)"
+                @keydown.backspace.prevent="removeMark(mark)"
+              >
+                <span class="mark-label">{{ markLabelOf(mark) }}</span>
+                <template v-if="mark.id === selectedMarkId && !viewing.locked">
+                  <span class="mark-tools" :class="markToolClass(mark)" @pointerdown.stop>
+                    <button
+                      type="button"
+                      class="mark-tool"
+                      aria-label="縮小標記"
+                      title="縮小"
+                      @click.stop="scaleMarkBy(mark, 1 / 1.15)"
+                    >
+                      −
+                    </button>
+                    <button
+                      type="button"
+                      class="mark-tool"
+                      aria-label="放大標記"
+                      title="放大"
+                      @click.stop="scaleMarkBy(mark, 1.15)"
+                    >
+                      ＋
+                    </button>
+                    <button
+                      type="button"
+                      class="mark-tool mark-tool-del"
+                      aria-label="刪除標記"
+                      title="刪除"
+                      @click.stop="removeMark(mark)"
+                    >
+                      ✕
+                    </button>
+                  </span>
+                  <span
+                    class="mark-resize"
+                    :class="markResizeClass(mark)"
+                    title="拖曳調整大小"
+                    aria-hidden="true"
+                    @pointerdown.stop.prevent="startMarkResize($event, mark)"
+                  >
+                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M8 16l8-8" />
+                      <path d="M9 8h7v7" />
+                    </svg>
+                  </span>
+                </template>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="viewer-foot">
           <span class="hint hide-rwd">
             Ctrl + 滾輪也可以縮放｜一筆記錄可以放多張圖片，第三顆按鈕是「設為縮圖」
           </span>
           <span class="spacer" />
-          <!-- 手機版才出現：縮放按鈕排在關閉的左邊（桌機版用上面那一組） -->
+          <!-- 手機版才出現：標記按鈕在縮放按鈕的左邊、縮放按鈕在關閉的左邊 -->
+          <button
+            v-if="!viewing.locked"
+            type="button"
+            class="btn btn-icon mark-toggle"
+            :class="{ 'is-active': markPanelOpen }"
+            :aria-expanded="markPanelOpen"
+            :aria-pressed="markPanelOpen"
+            aria-label="標記"
+            title="標記：選人物後在圖片上放標記，或加入文字"
+            @click="toggleMarkPanel"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 21s7-5.4 7-11a7 7 0 1 0-14 0c0 5.6 7 11 7 11z" />
+              <circle cx="12" cy="10" r="2.5" />
+            </svg>
+          </button>
           <span class="zoom-group">
             <button type="button" class="btn btn-icon" aria-label="縮小" title="縮小" @click="zoomBy(1 / 1.25)">
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -6227,6 +6730,21 @@ onUnmounted(() => {
   display: none;
 }
 
+/* 標記按鈕：桌機版在標題列（縮放按鈕左邊），手機版在下面那一排（縮放按鈕左邊） */
+.viewer-foot .mark-toggle {
+  display: none;
+}
+
+.mark-toggle svg {
+  display: block;
+}
+
+.mark-toggle.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+}
+
 .zoom-value {
   min-width: 46px;
   color: var(--muted);
@@ -6280,6 +6798,79 @@ onUnmounted(() => {
   font-size: 13px;
 }
 
+/* ---------- 看圖標記：面板、標記、工具列 ---------- */
+.mark-panel {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-areas:
+    'label select'
+    'input add'
+    'hint hint';
+  align-items: center;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+/* 桌機版：人物與文字排在同一行，面板矮一點 */
+@media (min-width: 561px) {
+  .mark-panel {
+    grid-template-columns: auto minmax(140px, 220px) minmax(0, 1fr) auto;
+    grid-template-areas:
+      'label select input add'
+      'hint hint hint hint';
+    column-gap: 10px;
+  }
+}
+
+.mark-panel-label {
+  grid-area: label;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.mark-person-select {
+  grid-area: select;
+}
+
+.mark-text-input {
+  grid-area: input;
+}
+
+.mark-text-add {
+  grid-area: add;
+}
+
+.mark-person-select,
+.mark-text-input {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  padding: 5px 10px;
+  font-size: 14px;
+}
+
+.mark-panel .btn {
+  min-height: 36px;
+}
+
+.mark-panel-hint {
+  grid-area: hint;
+  margin: 0;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+
+/* 面板開著時圖片區矮一點，整個看圖視窗才不會超出畫面 */
+.viewer.is-annotating .viewer-stage {
+  max-height: 56vh;
+}
+
 .viewer-stage {
   max-height: 68vh;
   overflow: auto;
@@ -6290,11 +6881,193 @@ onUnmounted(() => {
   touch-action: pan-x pan-y pinch-zoom;
 }
 
-.viewer-stage img {
-  display: block;
-  max-width: none;
+/* 圖片＋標記圖層：寬度跟著縮放（zoom）走，標記用 % 定位就會黏在圖片同一個點 */
+.viewer-canvas {
+  position: relative;
   margin: 0 auto;
   transition: width 0.12s ease;
+}
+
+.viewer-canvas.is-placing {
+  cursor: crosshair;
+}
+
+.viewer-canvas img {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-width: none;
+  margin: 0;
+  -webkit-user-drag: none;
+  user-select: none;
+}
+
+/* 標記圖層本身不吃點擊（只有標記吃），才不會擋到「點圖片」 */
+.mark-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.mark-layer.is-locked .mark {
+  pointer-events: none;
+  cursor: default;
+}
+
+.mark {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.32em 0.72em;
+  border: 2px solid #fff;
+  border-radius: 999px;
+  box-shadow: 0 2px 7px rgba(18, 22, 16, 0.32);
+  line-height: 1.25;
+  font-weight: 650;
+  white-space: nowrap;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  z-index: 2;
+}
+
+.mark--person {
+  background: var(--mark-color, #2f6f4e);
+  color: #fff;
+}
+
+.mark--text {
+  max-width: 11em;
+  border-color: #fffdf0;
+  border-radius: 0.55em;
+  background: #fff7cc;
+  color: #3d3200;
+  box-shadow: 0 0 0 1px #d6c264, 0 2px 7px rgba(18, 22, 16, 0.28);
+  text-align: center;
+  white-space: normal;
+  word-break: break-word;
+}
+
+.mark.is-selected {
+  z-index: 4;
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--accent), 0 3px 10px rgba(18, 22, 16, 0.32);
+}
+
+.mark.is-dragging {
+  cursor: grabbing;
+}
+
+/* 選取標記後上方浮出的 −／＋／✕ 工具列（太靠邊會自動換邊） */
+.mark-tools {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 8px);
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: 0 5px 16px rgba(18, 22, 16, 0.22);
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+  white-space: nowrap;
+  transform: translateX(-50%);
+  cursor: default;
+  z-index: 5;
+}
+
+.mark-tools.is-below {
+  bottom: auto;
+  top: calc(100% + 8px);
+}
+
+.mark-tools.is-left {
+  left: 0;
+  transform: none;
+}
+
+.mark-tools.is-right {
+  left: auto;
+  right: 0;
+  transform: none;
+}
+
+.mark-tool {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.mark-tool:hover {
+  background: var(--surface-2);
+}
+
+.mark-tool:active {
+  background: var(--accent-soft);
+}
+
+.mark-tool-del {
+  color: var(--danger);
+}
+
+/* 右下角的縮放圓點：拖它就可以把標記放大／縮小 */
+.mark-resize {
+  position: absolute;
+  right: -10px;
+  bottom: -10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+  background: #fff;
+  color: var(--accent);
+  box-shadow: 0 1px 5px rgba(18, 22, 16, 0.3);
+  cursor: nwse-resize;
+  touch-action: none;
+  z-index: 6;
+}
+
+.mark-resize.is-left {
+  right: auto;
+  left: -10px;
+}
+
+.mark-resize.is-top {
+  bottom: auto;
+  top: -10px;
+}
+
+@media (pointer: coarse) {
+  .mark-tool {
+    width: 34px;
+    height: 34px;
+  }
+
+  .mark-resize {
+    width: 28px;
+    height: 28px;
+  }
 }
 
 .viewer-foot {
@@ -6638,6 +7411,19 @@ onUnmounted(() => {
 
   .viewer-bar .zoom-group {
     display: none;
+  }
+
+  /* 手機版：標記按鈕改到最下面、排在縮放按鈕的左邊 */
+  .viewer-bar .mark-toggle {
+    display: none;
+  }
+
+  .viewer-foot .mark-toggle {
+    display: inline-flex;
+  }
+
+  .viewer.is-annotating .viewer-stage {
+    max-height: 46vh;
   }
 }
 </style>

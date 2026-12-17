@@ -1,5 +1,8 @@
 /* 匯出／匯入：單一 JSON 檔，圖片以 base64 夾在裡面。
    toBackup / fromBackup 的圖片轉換由外部注入，方便測試。 */
+import { normalizeMarks } from './marks.js'
+
+const cloneMarks = (marks) => normalizeMarks(marks).map((m) => ({ ...m }))
 
 const APP_ID = 'payment-records'
 /* v2：備份檔裡改成 sheets: [{ name, persons, records }]（一個檔案可以裝多個分頁）
@@ -49,6 +52,7 @@ export async function toBackupSheet(sheet, encodeImage = blobToBase64) {
             hash: img.hash ?? '',
             fileTime: img.fileTime ?? 0,
             fileTimeSource: img.fileTimeSource ?? 'file',
+            marks: cloneMarks(img.marks),
           })
         }
         return {
@@ -74,6 +78,7 @@ export async function toBackupSheet(sheet, encodeImage = blobToBase64) {
           payerId: r.payerId ?? '',
           beneficiaryIds: [...(r.beneficiaryIds ?? [])],
           note: r.note ?? '',
+          marks: cloneMarks(r.marks),
           image: typeof encoded === 'string' ? encoded : (encoded?.base64 ?? ''),
           images: extras,
         }
@@ -184,6 +189,7 @@ export async function fromBackup(payload, decodeImage = base64ToBlob) {
           hash: img.hash ?? '',
           fileTime: img.fileTime ?? 0,
           fileTimeSource: img.fileTimeSource ?? 'file',
+          marks: cloneMarks(img.marks),
         })
       }
       const baseId = raw.id ?? `imported-${records.length}`
@@ -214,6 +220,7 @@ export async function fromBackup(payload, decodeImage = base64ToBlob) {
         payerId: raw.payerId ?? '',
         beneficiaryIds: [...(raw.beneficiaryIds ?? [])],
         note: raw.note ?? '',
+        marks: cloneMarks(raw.marks),
       })
     }
   }
