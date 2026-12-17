@@ -21,11 +21,14 @@ import {
   MARK_TEXT_MAX,
   markColorFor,
   markLabel,
+  MAX_MARK_OPACITY,
+  MIN_MARK_OPACITY,
   moveMarkBy,
   normalizeMarks,
   PERSON_MARK,
   scaleMarkByFactor,
   scaleMarkFromDistance,
+  setMarkOpacity,
 } from './lib/marks.js'
 import { mergeParsed, parsePaymentText, pickDate, pickDefaultAmount, preloadOcr, recognizePasses } from './lib/ocr.js'
 /* 對話框統一走 src/lib/dialog.js（SweetAlert2，樣式在 style.css） */
@@ -2490,13 +2493,10 @@ const markPerson = computed(() => persons.value.find((p) => p.id === markPersonI
 /* 正在「選好人物、等使用者點圖片」的放標記狀態 */
 const markPlacing = computed(() => markPanelOpen.value && !!markPerson.value && !viewing.value?.locked)
 
-const markPanelHint = computed(() => {
-  if (markPerson.value) {
-    return `點圖片任意位置就能放「${markPerson.value.name}」的標記（可以連續放）；點標記可移動，拖右下角圓點或按 − ＋ 縮放。`
-  }
-  if (!persons.value.length) return '還沒有人物，請先回主畫面新增人物；也可以直接輸入文字按「加入文字」。'
-  return '先選人物再點圖片放標記；也可以直接輸入文字按「加入文字」。'
-})
+/* 目前選取的標記：面板第二行工具列（透明化／放大／縮小／移除）就是操作它 */
+const selectedMark = computed(
+  () => currentMarks.value.find((m) => m.id === selectedMarkId.value) ?? null,
+)
 
 /** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
 function ensureMarks(record) {
@@ -2738,14 +2738,8 @@ function markStyle(mark) {
   }
 }
 
-/* 工具列預設在標記上方；太靠上就換到下面，太靠左右就對齊那一邊，不會被切掉 */
-function markToolClass(mark) {
-  return {
-    'is-below': mark.y < 0.14,
-    'is-left': mark.x < 0.18,
-    'is-right': mark.x > 0.82,
-  }
-}
+/* 透明化：標記的透明度（1～100 → 0.01～1），套在標記本體上（選取外框與縮放圓點不受影響） */
+const markOpacity = (mark) => (Number(mark?.opacity ?? 100) || 100) / 100
 
 /* 右下角的縮放圓點：太靠右／下就翻到另一邊，才不會被圖片邊緣切掉 */
 function markResizeClass(mark) {
@@ -2828,6 +2822,44 @@ function addTextMark() {
 function scaleMarkBy(mark, factor) {
   if (viewing.value?.locked) return
   scaleMarkByFactor(mark, factor)
+}
+
+function scaleSelectedMark(factor) {
+  const mark = selectedMark.value
+  if (!mark) return
+  scaleMarkBy(mark, factor)
+}
+
+function removeSelectedMark() {
+  const mark = selectedMark.value
+  if (!mark) return
+  removeMark(mark)
+}
+
+/* 透明化滑桿（1～100）：拖動時即時套用到選取的標記 */
+function onOpacityRange(event) {
+  const mark = selectedMark.value
+  if (!mark) return
+  setMarkOpacity(mark, event.target.value)
+}
+
+/* 透明化數字框：可以自己打 1～100；打到一半（空字串）先不動，超出範圍會被拉回 1～100 */
+function onOpacityNumber(event) {
+  const mark = selectedMark.value
+  if (!mark) return
+  const raw = String(event.target.value ?? '').trim()
+  if (raw === '') return
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return
+  setMarkOpacity(mark, n)
+  if (Number(event.target.value) !== mark.opacity) event.target.value = String(mark.opacity)
+}
+
+/* 離開數字框（或按 Enter）時，把空字串／不完整的內容還原成目前的透明度 */
+function onOpacityCommit(event) {
+  const mark = selectedMark.value
+  if (!mark) return
+  event.target.value = String(mark.opacity ?? 100)
 }
 
 function removeMark(mark) {
@@ -5359,39 +5391,134 @@ onUnmounted(() => {
           />
         </div>
 
-        <!-- 標記面板：按了「標記」按鈕才出現（人物下拉選單＋輸入其他文字） -->
+        <!-- 標記面板：按了「標記」按鈕才出現
+             第一行：標記人物＋文字（同一行；手機的「人物」用短標籤、加入文字是圖示）
+             第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除） -->
         <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
-          <label class="mark-panel-label" for="mark-person-select">標記人物</label>
-          <select
-            id="mark-person-select"
-            v-model="markPersonId"
-            class="input mark-person-select"
-            :disabled="!persons.length"
-            aria-label="選擇標記的人物"
-          >
-            <option value="">{{ persons.length ? '選擇人物…' : '尚無人物，請先到主畫面新增' }}</option>
-            <option v-for="p in persons" :key="p.id" :value="p.id">{{ p.name }}</option>
-          </select>
-          <input
-            ref="markInputEl"
-            v-model="markText"
-            class="input mark-text-input"
-            type="text"
-            :maxlength="MARK_TEXT_MAX"
-            placeholder="或輸入其他文字…"
-            aria-label="其他文字"
-            @keydown.enter.prevent="addTextMark"
-          />
-          <button
-            type="button"
-            class="btn btn-icon mark-text-add"
-            :class="{ 'is-busy': !markText.trim() }"
-            :aria-disabled="!markText.trim()"
-            @click="addTextMark"
-          >
-            加入文字
-          </button>
-          <p class="mark-panel-hint">{{ markPanelHint }}</p>
+          <div class="mark-row mark-row-main">
+            <label class="mark-panel-label" for="mark-person-select">
+              <span class="full-label">標記人物</span><span class="short-label">人物</span>
+            </label>
+            <select
+              id="mark-person-select"
+              v-model="markPersonId"
+              class="input mark-person-select"
+              :disabled="!persons.length"
+              aria-label="選擇標記的人物"
+            >
+              <option value="">{{ persons.length ? '選人物…' : '尚無人物' }}</option>
+              <option v-for="p in persons" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+            <input
+              ref="markInputEl"
+              v-model="markText"
+              class="input mark-text-input"
+              type="text"
+              :maxlength="MARK_TEXT_MAX"
+              placeholder="輸入文字…"
+              aria-label="其他文字"
+              @keydown.enter.prevent="addTextMark"
+            />
+            <button
+              type="button"
+              class="btn btn-icon mark-text-add"
+              :class="{ 'is-busy': !markText.trim() }"
+              :aria-disabled="!markText.trim()"
+              aria-label="加入文字"
+              title="加入文字"
+              @click="addTextMark"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 6h10M9 6v12" />
+                <path d="M17.5 11.5v6M14.5 14.5h6" />
+              </svg>
+              <span class="hide-rwd">加入文字</span>
+            </button>
+          </div>
+          <div class="mark-row mark-row-tools" :class="{ 'is-idle': !selectedMark }">
+            <label class="mark-opacity-label" for="mark-opacity-range" title="透明化（1–100）">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="8.5" />
+                <path d="M12 3.5a8.5 8.5 0 0 1 0 17z" fill="currentColor" stroke="none" />
+              </svg>
+              <span class="hide-rwd">透明化</span>
+            </label>
+            <input
+              id="mark-opacity-range"
+              class="mark-opacity-range"
+              type="range"
+              :min="MIN_MARK_OPACITY"
+              :max="MAX_MARK_OPACITY"
+              step="1"
+              :value="selectedMark ? (selectedMark.opacity ?? 100) : 100"
+              :disabled="!selectedMark"
+              aria-label="透明化"
+              @input="onOpacityRange"
+            />
+            <input
+              class="input mark-opacity-num"
+              type="number"
+              :min="MIN_MARK_OPACITY"
+              :max="MAX_MARK_OPACITY"
+              step="1"
+              inputmode="numeric"
+              :value="selectedMark ? (selectedMark.opacity ?? 100) : 100"
+              :disabled="!selectedMark"
+              aria-label="透明化數值"
+              title="透明化（1–100）"
+              @input="onOpacityNumber"
+              @change="onOpacityCommit"
+              @blur="onOpacityCommit"
+            />
+            <span class="mark-opacity-unit" aria-hidden="true">%</span>
+            <button
+              type="button"
+              class="btn btn-icon mark-tool-btn"
+              :class="{ 'is-busy': !selectedMark }"
+              :aria-disabled="!selectedMark"
+              aria-label="放大標記"
+              title="放大標記"
+              @click="scaleSelectedMark(1.15)"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="8.5" />
+                <path d="M8 12h8M12 8v8" />
+              </svg>
+              <span class="hide-rwd">放大</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-icon mark-tool-btn"
+              :class="{ 'is-busy': !selectedMark }"
+              :aria-disabled="!selectedMark"
+              aria-label="縮小標記"
+              title="縮小標記"
+              @click="scaleSelectedMark(1 / 1.15)"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="8.5" />
+                <path d="M8 12h8" />
+              </svg>
+              <span class="hide-rwd">縮小</span>
+            </button>
+            <button
+              type="button"
+              class="btn btn-icon btn-danger mark-tool-btn"
+              :class="{ 'is-busy': !selectedMark }"
+              :aria-disabled="!selectedMark"
+              aria-label="刪除標記"
+              title="刪除標記"
+              @click="removeSelectedMark"
+            >
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4 7h16" />
+                <path d="M9 7V5h6v2" />
+                <path d="M6 7l1 13h10l1-13" />
+                <path d="M10 11v6M14 11v6" />
+              </svg>
+              <span class="hide-rwd">移除</span>
+            </button>
+          </div>
         </div>
 
         <p v-if="viewerMsg" class="viewer-msg">{{ viewerMsg }}</p>
@@ -5425,6 +5552,7 @@ onUnmounted(() => {
                 :data-mark-x="mark.x"
                 :data-mark-y="mark.y"
                 :data-mark-scale="mark.scale"
+                :data-mark-opacity="mark.opacity ?? 100"
                 role="button"
                 tabindex="0"
                 :aria-label="markAria(mark)"
@@ -5436,50 +5564,23 @@ onUnmounted(() => {
                 @keydown.delete.prevent="removeMark(mark)"
                 @keydown.backspace.prevent="removeMark(mark)"
               >
-                <span class="mark-label">{{ markLabelOf(mark) }}</span>
-                <template v-if="mark.id === selectedMarkId && !viewing.locked">
-                  <span class="mark-tools" :class="markToolClass(mark)" @pointerdown.stop>
-                    <button
-                      type="button"
-                      class="mark-tool"
-                      aria-label="縮小標記"
-                      title="縮小"
-                      @click.stop="scaleMarkBy(mark, 1 / 1.15)"
-                    >
-                      −
-                    </button>
-                    <button
-                      type="button"
-                      class="mark-tool"
-                      aria-label="放大標記"
-                      title="放大"
-                      @click.stop="scaleMarkBy(mark, 1.15)"
-                    >
-                      ＋
-                    </button>
-                    <button
-                      type="button"
-                      class="mark-tool mark-tool-del"
-                      aria-label="刪除標記"
-                      title="刪除"
-                      @click.stop="removeMark(mark)"
-                    >
-                      ✕
-                    </button>
-                  </span>
-                  <span
-                    class="mark-resize"
-                    :class="markResizeClass(mark)"
-                    title="拖曳調整大小"
-                    aria-hidden="true"
-                    @pointerdown.stop.prevent="startMarkResize($event, mark)"
-                  >
-                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <path d="M8 16l8-8" />
-                      <path d="M9 8h7v7" />
-                    </svg>
-                  </span>
-                </template>
+                <!-- 標記本體：透明化只套在這一層，選取外框與縮放圓點不會跟著變透明 -->
+                <span class="mark-body" :style="{ opacity: markOpacity(mark) }">
+                  <span class="mark-label">{{ markLabelOf(mark) }}</span>
+                </span>
+                <span
+                  v-if="mark.id === selectedMarkId && !viewing.locked"
+                  class="mark-resize"
+                  :class="markResizeClass(mark)"
+                  title="拖曳調整大小"
+                  aria-hidden="true"
+                  @pointerdown.stop.prevent="startMarkResize($event, mark)"
+                >
+                  <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M8 16l8-8" />
+                    <path d="M9 8h7v7" />
+                  </svg>
+                </span>
               </div>
             </div>
           </div>
@@ -6800,49 +6901,35 @@ onUnmounted(() => {
 
 /* ---------- 看圖標記：面板、標記、工具列 ---------- */
 .mark-panel {
-  display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
-  grid-template-areas:
-    'label select'
-    'input add'
-    'hint hint';
-  align-items: center;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
-  padding: 10px;
+  padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius-sm);
   background: var(--surface-2);
 }
 
-/* 桌機版：人物與文字排在同一行，面板矮一點 */
-@media (min-width: 561px) {
-  .mark-panel {
-    grid-template-columns: auto minmax(140px, 220px) minmax(0, 1fr) auto;
-    grid-template-areas:
-      'label select input add'
-      'hint hint hint hint';
-    column-gap: 10px;
-  }
+.mark-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* 第一行：人物下拉＋文字輸入＋加入文字（手機也維持同一行） */
+.mark-row-main {
+  display: grid;
+  grid-template-columns: auto minmax(0, 0.85fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
 }
 
 .mark-panel-label {
-  grid-area: label;
   color: var(--muted);
   font-size: 12.5px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.mark-person-select {
-  grid-area: select;
-}
-
-.mark-text-input {
-  grid-area: input;
-}
-
-.mark-text-add {
-  grid-area: add;
 }
 
 .mark-person-select,
@@ -6850,20 +6937,142 @@ onUnmounted(() => {
   width: 100%;
   min-width: 0;
   min-height: 36px;
-  padding: 5px 10px;
+  padding: 5px 8px;
   font-size: 14px;
+}
+
+.mark-text-add {
+  flex: none;
+  min-height: 36px;
+  padding: 0 10px;
+  gap: 5px;
 }
 
 .mark-panel .btn {
   min-height: 36px;
 }
 
-.mark-panel-hint {
-  grid-area: hint;
-  margin: 0;
+/* 第二行工具列：透明化（1～100）＋放大／縮小／移除（操作目前選取的標記） */
+.mark-row-tools {
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.mark-opacity-label {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 4px;
   color: var(--muted);
   font-size: 12.5px;
-  line-height: 1.45;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.mark-opacity-label svg {
+  display: block;
+}
+
+.mark-opacity-range {
+  flex: 1 1 70px;
+  width: auto;
+  min-width: 56px;
+  height: 28px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.mark-opacity-range:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.mark-opacity-num {
+  flex: none;
+  width: 48px;
+  min-height: 36px;
+  padding: 4px;
+  font-size: 14px;
+  text-align: center;
+  appearance: textfield;
+  -moz-appearance: textfield;
+}
+
+.mark-opacity-num::-webkit-outer-spin-button,
+.mark-opacity-num::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+.mark-opacity-unit {
+  flex: none;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.mark-tool-btn {
+  flex: none;
+  min-height: 36px;
+  padding: 0 9px;
+  gap: 4px;
+}
+
+/* 桌機版：人物下拉寬一點、面板間距寬一點 */
+@media (min-width: 561px) {
+  .mark-panel {
+    padding: 10px 12px;
+  }
+
+  .mark-row-main {
+    grid-template-columns: auto minmax(140px, 220px) minmax(0, 1fr) auto;
+    gap: 8px 10px;
+  }
+
+  .mark-row-tools {
+    gap: 8px;
+  }
+}
+
+/* 手機版（含加到主畫面的 PWA）：兩行都擠在同一行、不換行；
+   輸入框字級至少 16px（iOS 才不會自動放大，另有 style.css 全域規則把關） */
+@media (max-width: 560px) {
+  .mark-panel {
+    padding: 8px;
+    gap: 6px;
+  }
+
+  .mark-row-main,
+  .mark-row-tools {
+    gap: 5px;
+  }
+
+  .mark-panel-label {
+    font-size: 12px;
+  }
+
+  .mark-person-select,
+  .mark-text-input,
+  .mark-opacity-num {
+    min-height: 38px;
+    font-size: 16px;
+  }
+
+  .mark-panel .btn {
+    min-height: 38px;
+  }
+
+  .mark-text-add,
+  .mark-tool-btn {
+    padding: 0 7px;
+  }
+
+  .mark-opacity-num {
+    width: 42px;
+    padding: 4px 2px;
+  }
 }
 
 /* 面板開著時圖片區矮一點，整個看圖視窗才不會超出畫面 */
@@ -6917,15 +7126,9 @@ onUnmounted(() => {
 .mark {
   position: absolute;
   display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 0.32em 0.72em;
-  border: 2px solid #fff;
   border-radius: 999px;
-  box-shadow: 0 2px 7px rgba(18, 22, 16, 0.32);
   line-height: 1.25;
   font-weight: 650;
-  white-space: nowrap;
   transform: translate(-50%, -50%);
   pointer-events: auto;
   cursor: grab;
@@ -6935,15 +7138,30 @@ onUnmounted(() => {
   z-index: 2;
 }
 
-.mark--person {
+/* 標記本體：背景、邊框、文字都在這一層（透明化只套這一層，外框與圓點不跟著變透明） */
+.mark-body {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.32em 0.72em;
+  border: 2px solid #fff;
+  border-radius: inherit;
+  box-shadow: 0 2px 7px rgba(18, 22, 16, 0.32);
+  white-space: nowrap;
+}
+
+.mark--person .mark-body {
   background: var(--mark-color, #2f6f4e);
   color: #fff;
 }
 
 .mark--text {
+  border-radius: 0.55em;
+}
+
+.mark--text .mark-body {
   max-width: 11em;
   border-color: #fffdf0;
-  border-radius: 0.55em;
   background: #fff7cc;
   color: #3d3200;
   box-shadow: 0 0 0 1px #d6c264, 0 2px 7px rgba(18, 22, 16, 0.28);
@@ -6959,73 +7177,6 @@ onUnmounted(() => {
 
 .mark.is-dragging {
   cursor: grabbing;
-}
-
-/* 選取標記後上方浮出的 −／＋／✕ 工具列（太靠邊會自動換邊） */
-.mark-tools {
-  position: absolute;
-  left: 50%;
-  bottom: calc(100% + 8px);
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: var(--surface);
-  box-shadow: 0 5px 16px rgba(18, 22, 16, 0.22);
-  font-size: 13px;
-  font-weight: 600;
-  line-height: 1;
-  white-space: nowrap;
-  transform: translateX(-50%);
-  cursor: default;
-  z-index: 5;
-}
-
-.mark-tools.is-below {
-  bottom: auto;
-  top: calc(100% + 8px);
-}
-
-.mark-tools.is-left {
-  left: 0;
-  transform: none;
-}
-
-.mark-tools.is-right {
-  left: auto;
-  right: 0;
-  transform: none;
-}
-
-.mark-tool {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: transparent;
-  color: var(--text);
-  font-size: 15px;
-  font-weight: 700;
-  line-height: 1;
-  cursor: pointer;
-}
-
-.mark-tool:hover {
-  background: var(--surface-2);
-}
-
-.mark-tool:active {
-  background: var(--accent-soft);
-}
-
-.mark-tool-del {
-  color: var(--danger);
 }
 
 /* 右下角的縮放圓點：拖它就可以把標記放大／縮小 */
@@ -7059,11 +7210,6 @@ onUnmounted(() => {
 }
 
 @media (pointer: coarse) {
-  .mark-tool {
-    width: 34px;
-    height: 34px;
-  }
-
   .mark-resize {
     width: 28px;
     height: 28px;

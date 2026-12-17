@@ -630,6 +630,21 @@ body:has(dialog[open]) {
   }
 }
 
+/*
+ * 永久規則：手機／觸控裝置上的所有輸入框字級一律至少 16px。
+ * iOS（尤其加到主畫面的 PWA）對小於 16px 的輸入框會在聚焦時自動放大整個畫面，
+ * 所以這裡用全域規則強制 16px，任何新舊輸入框（含下拉選單、數字框、
+ * SweetAlert 的輸入框、各元件自己寫的樣式）都不會被蓋成更小字級。
+ * 滑桿、勾選框、單選框、檔案欄位不需要（不會跳出鍵盤）。
+ */
+@media (max-width: 560px), (pointer: coarse) {
+  input:not([type='checkbox']):not([type='radio']):not([type='range']):not([type='file']),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+}
+
 @media (pointer: coarse) {
   .btn-icon {
     min-height: 38px;

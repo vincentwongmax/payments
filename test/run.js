@@ -80,13 +80,17 @@ import {
   removeImage,
 } from '../src/lib/images.js'
 import {
+  clampMarkOpacity,
   createPersonMark,
   createTextMark,
+  DEFAULT_MARK_OPACITY,
   MARK_COLORS,
   MARK_TEXT_MAX,
   markColorFor,
   markLabel,
+  MAX_MARK_OPACITY,
   MAX_MARK_SCALE,
+  MIN_MARK_OPACITY,
   MIN_MARK_SCALE,
   moveMarkBy,
   normalizeMark,
@@ -94,6 +98,7 @@ import {
   PERSON_MARK,
   scaleMarkByFactor,
   scaleMarkFromDistance,
+  setMarkOpacity,
   TEXT_MARK,
 } from '../src/lib/marks.js'
 
@@ -547,7 +552,7 @@ const marksBackup = await toBackup(
           ...makeRecord({ id: 'r-mark', hash: 'h-mark' }),
           marks: [
             createPersonMark(personList[1], 0.2, 0.3, 'mk1'),
-            createTextMark('買單', 0.6, 0.7, 'mk2'),
+            setMarkOpacity(createTextMark('買單', 0.6, 0.7, 'mk2'), 45),
           ],
           extraImages: [
             {
@@ -576,6 +581,7 @@ assert.deepEqual(
 )
 assert.equal(marksRestored.records[0].marks[0].personName, '小明')
 assert.equal(marksRestored.records[0].marks[0].x, 0.2)
+assert.equal(marksRestored.records[0].marks[1].opacity, 45, '透明化（1～100）要跟著備份走')
 assert.equal(marksRestored.records[0].extraImages[0].marks[0].text, '附加圖上的字', '匯入後附加圖片的標記還在')
 
 /* ---------- 分頁 ---------- */
@@ -1276,6 +1282,25 @@ const tm = createTextMark('  晚餐 AA  ', 0.5, 0.5)
 assert.equal(tm.kind, TEXT_MARK)
 assert.equal(tm.text, '晚餐 AA')
 assert.equal(markLabel(tm, []), '晚餐 AA')
+assert.equal(tm.opacity, DEFAULT_MARK_OPACITY, '新標記預設完全不透明')
+assert.equal(pm.opacity, DEFAULT_MARK_OPACITY)
+
+/* 透明化（1～100）：限制在範圍內，壞值回到 100 */
+assert.equal(clampMarkOpacity(1), MIN_MARK_OPACITY)
+assert.equal(clampMarkOpacity(100), MAX_MARK_OPACITY)
+assert.equal(clampMarkOpacity(37.6), 38, '四捨五入到整數')
+assert.equal(clampMarkOpacity(0), MIN_MARK_OPACITY)
+assert.equal(clampMarkOpacity(-20), MIN_MARK_OPACITY)
+assert.equal(clampMarkOpacity(999), MAX_MARK_OPACITY)
+assert.equal(clampMarkOpacity('abc'), DEFAULT_MARK_OPACITY)
+assert.equal(clampMarkOpacity(undefined), DEFAULT_MARK_OPACITY)
+const faded = setMarkOpacity(createTextMark('淡一點', 0.4, 0.4), 30)
+assert.equal(faded.opacity, 30)
+assert.equal(setMarkOpacity(faded, 200).opacity, MAX_MARK_OPACITY)
+assert.equal(normalizeMark({ ...tm, opacity: 0 }).opacity, MIN_MARK_OPACITY)
+assert.equal(normalizeMark({ ...tm, opacity: 250 }).opacity, MAX_MARK_OPACITY)
+assert.equal(normalizeMark({ ...tm, opacity: 'oops' }).opacity, DEFAULT_MARK_OPACITY)
+assert.equal(normalizeMark({ kind: 'text', text: '舊資料沒有透明化', x: 0.5, y: 0.5 }).opacity, 100)
 assert.equal(createTextMark('   ', 0.5, 0.5), null, '空白文字不能加')
 assert.equal(createTextMark('x'.repeat(100), 0.5, 0.5).text.length, MARK_TEXT_MAX, '文字太長會截短')
 

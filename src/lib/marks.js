@@ -13,6 +13,10 @@ export const MARK_TEXT_MAX = 60
 export const MIN_MARK_SCALE = 0.5
 export const MAX_MARK_SCALE = 6
 export const DEFAULT_MARK_SCALE = 1
+/* 透明化：1（幾乎全透明）～100（完全不透明），預設 100 */
+export const MIN_MARK_OPACITY = 1
+export const MAX_MARK_OPACITY = 100
+export const DEFAULT_MARK_OPACITY = 100
 
 /* 人物標記的顏色盤：同一個人物永遠拿到同一個顏色（用人物 id 算，跟順序無關） */
 export const MARK_COLORS = [
@@ -43,6 +47,13 @@ export function clampMarkScale(value) {
   const n = Number(value)
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_MARK_SCALE
   return round(clamp(n, MIN_MARK_SCALE, MAX_MARK_SCALE), 3)
+}
+
+/** 透明化（1～100）：壞值或沒有設定就當成 100（完全不透明） */
+export function clampMarkOpacity(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return DEFAULT_MARK_OPACITY
+  return Math.round(clamp(n, MIN_MARK_OPACITY, MAX_MARK_OPACITY))
 }
 
 /** 這個人物用哪個顏色（同一 id 永遠一樣） */
@@ -87,6 +98,7 @@ export function normalizeMark(raw) {
     x: clampMarkCoord(raw.x),
     y: clampMarkCoord(raw.y),
     scale: clampMarkScale(raw.scale),
+    opacity: clampMarkOpacity(raw.opacity ?? DEFAULT_MARK_OPACITY),
   }
 }
 
@@ -136,6 +148,13 @@ export function moveMarkBy(mark, startX, startY, dx, dy, width, height) {
 export function scaleMarkByFactor(mark, factor) {
   if (!mark) return mark
   mark.scale = clampMarkScale((mark.scale || DEFAULT_MARK_SCALE) * factor)
+  return mark
+}
+
+/** 透明化：直接設定標記的透明度（1～100） */
+export function setMarkOpacity(mark, value) {
+  if (!mark) return mark
+  mark.opacity = clampMarkOpacity(value)
   return mark
 }
 
