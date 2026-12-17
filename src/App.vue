@@ -2511,6 +2511,8 @@ const markPanelOpen = ref(false)
 /* 下拉選單選中的人物：非空＝點圖片就會放這個人物的標記 */
 const markPersonId = ref('')
 const markText = ref('')
+/* 文字輸入模式：平常收起（第一行只顯示人物名字＋T+ 圖示），按 T+ 才展開整行輸入框 */
+const markTextMode = ref(false)
 const selectedMarkId = ref('')
 const draggingMarkId = ref('')
 /* 顏色列現在要改的是「標記底色（mark）」還是「文字顏色（text）」 */
@@ -2527,7 +2529,9 @@ const currentMarks = computed(() => {
 
 const markPerson = computed(() => persons.value.find((p) => p.id === markPersonId.value) ?? null)
 /* 正在「選好人物、等使用者點圖片」的放標記狀態 */
-const markPlacing = computed(() => markPanelOpen.value && !!markPerson.value && !viewing.value?.locked)
+const markPlacing = computed(
+  () => markPanelOpen.value && !markTextMode.value && !!markPerson.value && !viewing.value?.locked,
+)
 
 /* 目前選取的標記：面板第二行工具列（透明化／放大／縮小／移除）與第三行顏色列都是操作它 */
 const selectedMark = computed(
@@ -2593,9 +2597,36 @@ function applyNewMarkDefaults(mark) {
   return mark
 }
 
-/* 人物清單改成勾選：點一下選取、再點一下取消（一次只選一位，建立標記後自動取消選取） */
+/* 人物清單改成只點名字選取：點一下選取、再點一下取消（一次只選一位，建立標記後自動取消選取） */
 function toggleMarkPerson(id) {
   markPersonId.value = markPersonId.value === id ? '' : id
+}
+
+/* 按 T+ 圖示：隱藏人物名字、輸入框放大到整行並聚焦；加入文字（或再按一次 T+／Esc）後回到正常 */
+function openTextMode() {
+  if (viewing.value?.locked) return
+  markPersonId.value = ''
+  markTextMode.value = true
+  nextTick(() => markInputEl.value?.focus?.())
+}
+
+function closeTextMode() {
+  markTextMode.value = false
+  markText.value = ''
+  markInputEl.value?.blur?.()
+}
+
+function onAddTextClick() {
+  if (viewing.value?.locked) return
+  if (!markTextMode.value) {
+    openTextMode()
+    return
+  }
+  if (!markText.value.trim()) {
+    closeTextMode()
+    return
+  }
+  addTextMark()
 }
 
 /** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
@@ -2614,6 +2645,7 @@ function resetMarkUi(record = viewing.value) {
   markPanelOpen.value = false
   markPersonId.value = ''
   markText.value = ''
+  markTextMode.value = false
   selectedMarkId.value = ''
   colorTarget.value = 'mark'
 }
@@ -2817,6 +2849,7 @@ function toggleMarkPanel() {
     endMarkDrag()
     markPersonId.value = ''
     markText.value = ''
+    markTextMode.value = false
     selectedMarkId.value = ''
   }
 }
@@ -2924,6 +2957,8 @@ function addTextMark() {
   currentMarks.value.push(mark)
   selectedMarkId.value = mark.id
   markText.value = ''
+  /* 加入後回到正常：收輸入框、人物名字重新顯示 */
+  markTextMode.value = false
   markInputEl.value?.blur?.()
 }
 
@@ -3164,7 +3199,7 @@ const splitStatus = computed(() => {
       : v.diff < 0
         ? `尚差 ${formatAmount(Math.abs(v.diff))}`
         : `超出 ${formatAmount(v.diff)}`
-  if (!v.allValid) return { kind: 'err', text: `還有分配列沒填好（${diffText}）` }
+  if (!v.allValid) return { kind: 'err', text: `沒填好（${diffText}）` }
   if (!hasTarget) return { kind: 'warn', text: v.total === 0 ? '主頁尚未填付款金額' : '付款金額不是有效數字' }
   if (Math.abs(v.diff) < 0.005) return { kind: 'ok', text: '總和等於付款金額' }
   if (v.diff < 0) return { kind: 'warn', text: `尚差 ${formatAmount(Math.abs(v.diff))}` }
@@ -5810,46 +5845,42 @@ onUnmounted(() => {
              第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除）
              第三行：顏色（標記底色／文字顏色，7 色＋自訂色） -->
         <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
-          <div class="mark-row mark-row-main">
-            <div class="mark-people" role="group" aria-label="選擇標記的人物">
+          <div class="mark-row mark-row-main" :class="{ 'is-text-mode': markTextMode }">
+            <!-- 平常：人物名字選取（只有名字，沒有勾選框）＋ T+ 圖示 -->
+            <div v-show="!markTextMode" class="mark-people" role="group" aria-label="選擇標記的人物">
               <button
                 v-for="p in persons"
                 :key="p.id"
                 type="button"
                 class="mark-person-chip"
                 :class="{ on: markPersonId === p.id }"
-                role="checkbox"
-                :aria-checked="markPersonId === p.id ? 'true' : 'false'"
-                :title="`勾選後點圖片放「${p.name}」的標記`"
+                :aria-pressed="markPersonId === p.id ? 'true' : 'false'"
+                :title="`點一下選取「${p.name}」，再點圖片放標記`"
                 @click="toggleMarkPerson(p.id)"
               >
-                <span class="mark-person-box" aria-hidden="true">
-                  <svg v-if="markPersonId === p.id" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
-                    <path d="M5 12.5l4.5 4.5L19 7" />
-                  </svg>
-                </span>
                 <span class="mark-person-name">{{ p.name }}</span>
               </button>
               <span v-if="!persons.length" class="mark-people-empty">尚無人物</span>
             </div>
+            <!-- 按了 T+ 才出現：輸入框放大到整行、人物名字收起來 -->
             <input
+              v-show="markTextMode"
               ref="markInputEl"
               v-model="markText"
               class="input mark-text-input"
               type="text"
               :maxlength="MARK_TEXT_MAX"
-              placeholder="文字…"
+              placeholder="輸入文字…"
               aria-label="其他文字"
-              @keydown.enter.prevent="addTextMark"
+              @keydown.enter.prevent="markText.trim() ? addTextMark() : closeTextMode()"
+              @keydown.esc.prevent="closeTextMode"
             />
             <button
               type="button"
               class="btn btn-icon mark-text-add"
-              :class="{ 'is-busy': !markText.trim() }"
-              :aria-disabled="!markText.trim()"
               aria-label="加入文字"
               title="加入文字"
-              @click="addTextMark"
+              @click="onAddTextClick"
             >
               <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4 6h10M9 6v12" />
@@ -7626,9 +7657,8 @@ onUnmounted(() => {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 5px;
   min-height: 34px;
-  padding: 0 10px 0 7px;
+  padding: 0 12px;
   border: 1px solid #d5dbcf;
   border-radius: 999px;
   background: #fff;
@@ -7644,6 +7674,7 @@ onUnmounted(() => {
   border-color: var(--muted);
 }
 
+/* 選取中：名字 chip 變主要色（沒有勾選框，只靠外框與底色顯示已選） */
 .mark-person-chip.on {
   border-color: var(--accent);
   background: var(--accent-soft);
@@ -7652,38 +7683,16 @@ onUnmounted(() => {
   box-shadow: 0 0 0 2px rgba(47, 111, 78, 0.12);
 }
 
-.mark-person-box {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 17px;
-  height: 17px;
-  border: 1.5px solid #b9c2b2;
-  border-radius: 5px;
-  background: #fff;
-  color: #fff;
-  transition: background 0.14s, border-color 0.14s;
-}
-
-.mark-person-chip.on .mark-person-box {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.mark-person-box svg {
-  display: block;
-}
-
 .mark-people-empty {
   color: var(--muted);
   font-size: 12.5px;
   white-space: nowrap;
 }
 
+/* 文字輸入框：平常隱藏（v-show），按 T+ 才展開並佔滿整行（人物名字同時收起來） */
 .mark-text-input {
-  flex: 0 1 190px;
-  width: 190px;
+  flex: 1 1 auto;
+  width: 100%;
   min-width: 0;
   min-height: 36px;
   padding: 5px 9px;
@@ -7694,24 +7703,20 @@ onUnmounted(() => {
   box-shadow: inset 0 1px 2px rgba(24, 38, 26, 0.04);
 }
 
-/* 加入文字：手機只顯示圖示（壓縮文字框大小後，把空間留給人物勾選清單） */
+/* T+ 圖示：按一下展開文字輸入框；再按一下加入文字並收回去 */
 .mark-text-add {
   flex: none;
   min-height: 36px;
   padding: 0 10px;
   gap: 5px;
-  border-radius: 10px;
-}
-
-/* 文字框有內容時，加入文字按鈕變成主要色（沒內容時是灰的不能按） */
-.mark-text-add:not(.is-busy) {
   border-color: var(--accent);
+  border-radius: 10px;
   background: var(--accent);
   color: #fff;
   box-shadow: 0 3px 8px -2px rgba(47, 111, 78, 0.45);
 }
 
-.mark-text-add:not(.is-busy):hover {
+.mark-text-add:hover {
   border-color: var(--accent-dark);
   background: var(--accent-dark);
 }
@@ -7983,15 +7988,13 @@ onUnmounted(() => {
 
   .mark-person-chip {
     min-height: 38px;
-    padding: 0 9px 0 6px;
+    padding: 0 11px;
     font-size: 13px;
   }
 
   .mark-text-input {
-    flex: 0 1 92px;
-    width: 92px;
     min-height: 38px;
-    padding: 5px 8px;
+    padding: 5px 9px;
     font-size: 16px;
   }
 
@@ -8542,21 +8545,29 @@ onUnmounted(() => {
     display: inline-flex;
   }
 
-  /* 手機／PWA 看圖：上下留白縮小一點、圖片區加高，能看到更多圖片內容 */
+  /* 手機／PWA 看圖：對話框固定佔滿可用高度（以一般看圖頁的尺寸為準），
+     打開／關閉標記模式時上下的位置與大小都完全一樣；圖片區自己吃掉剩下的高度 */
+  .viewer[open] {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow: hidden;
+  }
+
   .viewer-body {
+    flex: 1 1 auto;
+    min-height: 0;
     padding: 8px;
     gap: 8px;
   }
 
   .viewer-stage {
-    max-height: min(78vh, calc(100vh - 180px));
-    max-height: min(78vh, calc(100dvh - 180px));
-  }
-
-  /* 標記模式打開時圖片管理那一行收起來，省下的空間也給圖片 */
-  .viewer.is-annotating .viewer-stage {
-    max-height: min(50vh, calc(100vh - 310px));
-    max-height: min(50vh, calc(100dvh - 310px));
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: none;
   }
 }
 
