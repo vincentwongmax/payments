@@ -16,14 +16,20 @@ import {
   removeImage,
 } from './lib/images.js'
 import {
+  clampMarkOpacity,
   createPersonMark,
   createTextMark,
+  DEFAULT_NEW_MARK_COLOR,
+  DEFAULT_NEW_MARK_OPACITY,
+  DEFAULT_NEW_MARK_TEXT_COLOR,
   MARK_TEXT_MAX,
   markColorFor,
   markLabel,
   MAX_MARK_OPACITY,
   MIN_MARK_OPACITY,
   moveMarkBy,
+  normalizeHexColor,
+  normalizeMarkDefaults,
   normalizeMarks,
   PERSON_MARK,
   PICKER_COLORS,
@@ -971,6 +977,12 @@ const DEFAULT_NEED_COLOR = '#f2e600'
 const lockColor = ref(DEFAULT_LOCK_COLOR)
 const pickColor = ref(DEFAULT_PICK_COLOR)
 const needColor = ref(DEFAULT_NEED_COLOR)
+/* 新標記預設外觀（設定頁「看圖標記預設」）：透明化＋底色＋文字顏色 */
+const markDefaultOpacity = ref(DEFAULT_NEW_MARK_OPACITY)
+const markDefaultColor = ref(DEFAULT_NEW_MARK_COLOR)
+const markDefaultTextColor = ref(DEFAULT_NEW_MARK_TEXT_COLOR)
+/* 設定頁的預設顏色列現在改「標記底色」還是「文字顏色」 */
+const defaultColorTarget = ref('mark')
 /* 輸入框裡的字（按 Enter 或離開欄位才套用，打錯就還原） */
 const lockDraft = ref(DEFAULT_LOCK_COLOR)
 const pickDraft = ref(DEFAULT_PICK_COLOR)
@@ -2525,15 +2537,66 @@ const selectedMark = computed(
 /* 只有「標記模式打開、而且這筆沒有鎖定」時才能移動／縮放／改色／刪除標記 */
 const canEditMarks = computed(() => markPanelOpen.value && !viewing.value?.locked)
 
-/* 顏色列目前顯示的色值（沒有選標記時給預設色） */
+/* 顏色列／透明化目前顯示的值（沒有選標記時顯示「新標記預設」） */
 const selectedColorValue = computed(() => {
   const mark = selectedMark.value
-  if (!mark) return colorTarget.value === 'text' ? '#ffffff' : '#2f6f4e'
+  if (!mark) {
+    return colorTarget.value === 'text' ? markDefaultTextColor.value : markDefaultColor.value
+  }
   return (colorTarget.value === 'text' ? mark.textColor : mark.color) || '#2f6f4e'
 })
 const selectedColorIsCustom = computed(
   () => !!selectedMark.value && !PICKER_COLORS.includes(selectedColorValue.value),
 )
+const opacityShown = computed(() =>
+  selectedMark.value ? (selectedMark.value.opacity ?? 100) : markDefaultOpacity.value,
+)
+
+/* 設定頁的預設顏色列 */
+const defaultColorValue = computed(() =>
+  defaultColorTarget.value === 'text' ? markDefaultTextColor.value : markDefaultColor.value,
+)
+const defaultColorIsCustom = computed(() => !PICKER_COLORS.includes(defaultColorValue.value))
+
+function setDefaultOpacity(value) {
+  markDefaultOpacity.value = clampMarkOpacity(value)
+}
+
+function onDefaultOpacityNumber(event) {
+  const raw = String(event.target.value ?? '').trim()
+  if (raw === '') return
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return
+  markDefaultOpacity.value = clampMarkOpacity(n)
+  if (Number(event.target.value) !== markDefaultOpacity.value) {
+    event.target.value = String(markDefaultOpacity.value)
+  }
+}
+
+function onDefaultOpacityCommit(event) {
+  event.target.value = String(markDefaultOpacity.value)
+}
+
+function setDefaultColor(value) {
+  const hex = normalizeHexColor(value)
+  if (!hex) return
+  if (defaultColorTarget.value === 'text') markDefaultTextColor.value = hex
+  else markDefaultColor.value = hex
+}
+
+/* 新標記套用設定頁的預設外觀（舊標記不會被改） */
+function applyNewMarkDefaults(mark) {
+  if (!mark) return mark
+  mark.color = markDefaultColor.value
+  mark.textColor = markDefaultTextColor.value
+  mark.opacity = clampMarkOpacity(markDefaultOpacity.value)
+  return mark
+}
+
+/* 人物清單改成勾選：點一下選取、再點一下取消（一次只選一位，建立標記後自動取消選取） */
+function toggleMarkPerson(id) {
+  markPersonId.value = markPersonId.value === id ? '' : id
+}
 
 /** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
 function ensureMarks(record) {
@@ -2765,7 +2828,8 @@ function markAria(mark) {
   return `${kind}：${markLabelOf(mark)}`
 }
 
-/* 標記的位置（圖片相對座標）、大小（倍率）、底色與文字顏色 → 實際樣式 */
+/* 標記的位置（圖片相對座標）、大小（倍率×圖片縮放）、底色與文字顏色 → 實際樣式
+   大小要乘上 zoom：圖片放大縮小時，標記在圖片上的相對大小不變（跟圖片一起縮放），位置也用 % 固定 */
 function markStyle(mark) {
   const scale = mark.scale || 1
   const isPerson = mark.kind === PERSON_MARK
@@ -2774,7 +2838,7 @@ function markStyle(mark) {
     top: `${mark.y * 100}%`,
     '--mark-color': mark.color || (isPerson ? markColorFor(mark.personId) : '#fff7cc'),
     '--mark-text-color': mark.textColor || (isPerson ? '#ffffff' : '#3d3200'),
-    fontSize: `${Math.round(15 * scale * 100) / 100}px`,
+    fontSize: `${Math.round(15 * scale * (zoom.value || 1) * 100) / 100}px`,
   }
 }
 
@@ -2810,14 +2874,18 @@ function placePersonMarkAt(event) {
   if (!person || !canvas) return
   const rect = canvas.getBoundingClientRect()
   if (!rect.width || !rect.height) return
-  const mark = createPersonMark(
-    person,
-    (event.clientX - rect.left) / rect.width,
-    (event.clientY - rect.top) / rect.height,
+  const mark = applyNewMarkDefaults(
+    createPersonMark(
+      person,
+      (event.clientX - rect.left) / rect.width,
+      (event.clientY - rect.top) / rect.height,
+    ),
   )
   if (!mark) return
   currentMarks.value.push(mark)
   selectedMarkId.value = mark.id
+  /* 建立標記後取消人物選取（下一次點圖片不會又放一個，要再標記得重新勾選人物） */
+  markPersonId.value = ''
 }
 
 /* 文字標記先放在「現在看得到的畫面中央」；連續加的時候會錯開，不會疊在一起 */
@@ -2851,7 +2919,7 @@ function addTextMark() {
   const text = markText.value.trim()
   if (!record || record.locked || !text) return
   const pos = nextTextPosition()
-  const mark = createTextMark(text, pos.x, pos.y)
+  const mark = applyNewMarkDefaults(createTextMark(text, pos.x, pos.y))
   if (!mark) return
   currentMarks.value.push(mark)
   selectedMarkId.value = mark.id
@@ -3089,7 +3157,14 @@ const splitStatus = computed(() => {
   const record = splitRecord.value
   const rawAmount = String(record?.amount ?? '').trim()
   const hasTarget = Number.isFinite(Number(rawAmount)) && Number(rawAmount) > 0
-  if (!v.allValid) return { kind: 'err', text: '還有分配列沒填好' }
+  /* 誤差金額（只算已填好的列）：不管是「尚差」還是「超出」都一起顯示 */
+  const diffText =
+    Math.abs(v.diff) < 0.005
+      ? '差額 0'
+      : v.diff < 0
+        ? `尚差 ${formatAmount(Math.abs(v.diff))}`
+        : `超出 ${formatAmount(v.diff)}`
+  if (!v.allValid) return { kind: 'err', text: `還有分配列沒填好（${diffText}）` }
   if (!hasTarget) return { kind: 'warn', text: v.total === 0 ? '主頁尚未填付款金額' : '付款金額不是有效數字' }
   if (Math.abs(v.diff) < 0.005) return { kind: 'ok', text: '總和等於付款金額' }
   if (v.diff < 0) return { kind: 'warn', text: `尚差 ${formatAmount(Math.abs(v.diff))}` }
@@ -3934,6 +4009,15 @@ async function persist() {
     await put('settings', { id: 'lockColor', value: lockColor.value })
     await put('settings', { id: 'pickColor', value: pickColor.value })
     await put('settings', { id: 'needColor', value: needColor.value })
+    /* 看圖標記的預設外觀（透明度 1–100、底色、文字顏色） */
+    await put('settings', {
+      id: 'markDefaults',
+      value: {
+        opacity: markDefaultOpacity.value,
+        color: markDefaultColor.value,
+        textColor: markDefaultTextColor.value,
+      },
+    })
     /* 暫停圖片 OCR：勾選期間上傳的圖不辨識（直接標成已跳過） */
     await put('settings', { id: 'pauseOcr', value: pauseOcr.value })
     storageError.value = ''
@@ -3955,6 +4039,9 @@ watch(
     lockColor,
     pickColor,
     needColor,
+    markDefaultOpacity,
+    markDefaultColor,
+    markDefaultTextColor,
     pauseOcr,
   ],
   () => {
@@ -4384,6 +4471,11 @@ onMounted(async () => {
     lockColor.value = normalizeHex(settings.find((s) => s.id === 'lockColor')?.value) || DEFAULT_LOCK_COLOR
     pickColor.value = normalizeHex(settings.find((s) => s.id === 'pickColor')?.value) || DEFAULT_PICK_COLOR
     needColor.value = normalizeHex(settings.find((s) => s.id === 'needColor')?.value) || DEFAULT_NEED_COLOR
+    /* 看圖標記預設外觀（沒存過就是 55%、紅底、白字） */
+    const savedMarkDefaults = normalizeMarkDefaults(settings.find((s) => s.id === 'markDefaults')?.value)
+    markDefaultOpacity.value = savedMarkDefaults.opacity
+    markDefaultColor.value = savedMarkDefaults.color
+    markDefaultTextColor.value = savedMarkDefaults.textColor
     /* 暫停圖片 OCR（預設關閉） */
     pauseOcr.value = settings.find((s) => s.id === 'pauseOcr')?.value === true
     const links = settings.find((s) => s.id === 'appliedShareLinks')?.value
@@ -4756,6 +4848,114 @@ onUnmounted(() => {
         </div>
 
         <p class="hint">顏色存在本機，重新整理或重開 App 都還在；「重置」不會清掉這個設定。</p>
+      </section>
+
+      <!-- 看圖標記預設：打開標記模式後，新標記預設的透明度與顏色 -->
+      <section class="card">
+        <div class="card-head card-head-inline">
+          <h2>看圖標記預設</h2>
+        </div>
+        <p class="hint">
+          打開標記模式後，新建立的標記會用這裡設定的透明度與顏色（已經建立的標記不會被改）。
+        </p>
+        <div class="mark-defaults">
+          <div class="mark-default-row">
+            <span class="mark-default-label">透明度</span>
+            <input
+              class="mark-opacity-range"
+              type="range"
+              :min="MIN_MARK_OPACITY"
+              :max="MAX_MARK_OPACITY"
+              step="1"
+              :value="markDefaultOpacity"
+              aria-label="新標記預設透明度"
+              @input="setDefaultOpacity($event.target.value)"
+            />
+            <input
+              class="input mark-opacity-num"
+              type="number"
+              :min="MIN_MARK_OPACITY"
+              :max="MAX_MARK_OPACITY"
+              step="1"
+              inputmode="numeric"
+              :value="markDefaultOpacity"
+              aria-label="新標記預設透明度數值"
+              @input="onDefaultOpacityNumber"
+              @change="onDefaultOpacityCommit"
+              @blur="onDefaultOpacityCommit"
+            />
+            <span class="mark-opacity-unit" aria-hidden="true">%</span>
+          </div>
+          <div class="mark-default-row">
+            <span class="mark-default-label">顏色</span>
+            <div class="mark-color-target" role="group" aria-label="要變更新標記的哪個預設顏色">
+              <button
+                type="button"
+                class="mark-seg"
+                :class="{ on: defaultColorTarget === 'mark' }"
+                :aria-pressed="defaultColorTarget === 'mark'"
+                title="新標記的底色"
+                @click="defaultColorTarget = 'mark'"
+              >
+                標記
+              </button>
+              <button
+                type="button"
+                class="mark-seg"
+                :class="{ on: defaultColorTarget === 'text' }"
+                :aria-pressed="defaultColorTarget === 'text'"
+                title="新標記的文字顏色"
+                @click="defaultColorTarget = 'text'"
+              >
+                文字
+              </button>
+            </div>
+            <div class="mark-swatches" role="group" :aria-label="defaultColorTarget === 'text' ? '預設文字顏色' : '預設標記底色'">
+              <button
+                v-for="c in PICKER_COLORS"
+                :key="`default-${c}`"
+                type="button"
+                class="mark-swatch"
+                :class="{ on: defaultColorValue === c }"
+                :style="{ '--sw': c }"
+                :aria-label="`預設${defaultColorTarget === 'text' ? '文字' : '標記'}顏色 ${c}`"
+                :title="c"
+                @click="setDefaultColor(c)"
+              />
+              <label
+                class="mark-swatch mark-swatch-custom"
+                :class="{ on: defaultColorIsCustom, 'is-custom': defaultColorIsCustom }"
+                :style="{ '--sw': defaultColorValue }"
+                title="自訂顏色"
+              >
+                <input
+                  type="color"
+                  class="mark-color-input"
+                  :value="defaultColorValue"
+                  aria-label="自訂預設顏色"
+                  @input="setDefaultColor($event.target.value)"
+                />
+                <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </label>
+            </div>
+          </div>
+          <div class="mark-default-row">
+            <span class="mark-default-label">預覽</span>
+            <span
+              class="mark-default-preview"
+              :style="{
+                background: markDefaultColor,
+                color: markDefaultTextColor,
+                opacity: markDefaultOpacity / 100,
+              }"
+            >
+              標記預覽
+            </span>
+          </div>
+        </div>
+        <p class="hint">設定存在本機，重新整理或重開 App 都還在；「重置」不會清掉這個設定。</p>
       </section>
 
       <!-- 匯出與傳輸：把資料帶出去的三種方式（文字／圖片／另一台裝置）
@@ -5528,8 +5728,8 @@ onUnmounted(() => {
           </span>
         </div>
 
-        <!-- 上一張／下一張與圖片管理（只有一張時不需要換頁，按鈕就先不顯示） -->
-        <div class="viewer-gal">
+        <!-- 上一張／下一張與圖片管理（標記模式打開時整行收起來，關掉就回復） -->
+        <div v-show="!markPanelOpen" class="viewer-gal">
           <template v-if="viewingImages.length > 1">
             <button
               type="button"
@@ -5606,35 +5806,39 @@ onUnmounted(() => {
         </div>
 
         <!-- 標記面板：按了「標記」按鈕才出現
-             第一行：標記人物＋文字（同一行；手機的「人物」用短標籤、加入文字是圖示）
+             第一行：人物（列出勾選，不用下拉）＋文字（壓縮輸入框）＋加入文字
              第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除）
              第三行：顏色（標記底色／文字顏色，7 色＋自訂色） -->
         <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
           <div class="mark-row mark-row-main">
-            <label class="mark-panel-label" for="mark-person-select">
-              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <circle cx="12" cy="8" r="3.5" />
-                <path d="M5 20a7 7 0 0 1 14 0" />
-              </svg>
-              <span class="full-label">標記人物</span><span class="short-label">人物</span>
-            </label>
-            <select
-              id="mark-person-select"
-              v-model="markPersonId"
-              class="input mark-person-select"
-              :disabled="!persons.length"
-              aria-label="選擇標記的人物"
-            >
-              <option value="">{{ persons.length ? '選人物…' : '尚無人物' }}</option>
-              <option v-for="p in persons" :key="p.id" :value="p.id">{{ p.name }}</option>
-            </select>
+            <div class="mark-people" role="group" aria-label="選擇標記的人物">
+              <button
+                v-for="p in persons"
+                :key="p.id"
+                type="button"
+                class="mark-person-chip"
+                :class="{ on: markPersonId === p.id }"
+                role="checkbox"
+                :aria-checked="markPersonId === p.id ? 'true' : 'false'"
+                :title="`勾選後點圖片放「${p.name}」的標記`"
+                @click="toggleMarkPerson(p.id)"
+              >
+                <span class="mark-person-box" aria-hidden="true">
+                  <svg v-if="markPersonId === p.id" viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 12.5l4.5 4.5L19 7" />
+                  </svg>
+                </span>
+                <span class="mark-person-name">{{ p.name }}</span>
+              </button>
+              <span v-if="!persons.length" class="mark-people-empty">尚無人物</span>
+            </div>
             <input
               ref="markInputEl"
               v-model="markText"
               class="input mark-text-input"
               type="text"
               :maxlength="MARK_TEXT_MAX"
-              placeholder="輸入文字…"
+              placeholder="文字…"
               aria-label="其他文字"
               @keydown.enter.prevent="addTextMark"
             />
@@ -5669,7 +5873,7 @@ onUnmounted(() => {
               :min="MIN_MARK_OPACITY"
               :max="MAX_MARK_OPACITY"
               step="1"
-              :value="selectedMark ? (selectedMark.opacity ?? 100) : 100"
+              :value="opacityShown"
               :disabled="!selectedMark"
               aria-label="透明化"
               @input="onOpacityRange"
@@ -5681,7 +5885,7 @@ onUnmounted(() => {
               :max="MAX_MARK_OPACITY"
               step="1"
               inputmode="numeric"
-              :value="selectedMark ? (selectedMark.opacity ?? 100) : 100"
+              :value="opacityShown"
               :disabled="!selectedMark"
               aria-label="透明化數值"
               title="透明化（1–100）"
@@ -7392,35 +7596,97 @@ onUnmounted(() => {
   min-width: 0;
 }
 
-/* 第一行：人物下拉＋文字輸入＋加入文字（手機也維持同一行） */
+/* 第一行：人物（列出勾選）＋壓縮的文字輸入＋加入文字（同一行） */
 .mark-row-main {
-  display: grid;
-  grid-template-columns: auto minmax(0, 0.85fr) minmax(0, 1fr) auto;
+  display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.mark-panel-label {
-  display: inline-flex;
+/* 人物清單：一顆一顆像核取方塊的 chip，橫向排列；太多人時橫向捲動、不換行 */
+.mark-people {
+  display: flex;
+  flex: 1 1 auto;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
+  min-width: 0;
+  padding: 2px 1px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mark-people::-webkit-scrollbar {
+  display: none;
+}
+
+.mark-person-chip {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 34px;
+  padding: 0 10px 0 7px;
+  border: 1px solid #d5dbcf;
+  border-radius: 999px;
+  background: #fff;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s, color 0.14s, box-shadow 0.14s;
+}
+
+.mark-person-chip:hover {
+  border-color: var(--muted);
+}
+
+.mark-person-chip.on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
   color: var(--accent-dark);
-  font-size: 12.5px;
   font-weight: 650;
+  box-shadow: 0 0 0 2px rgba(47, 111, 78, 0.12);
+}
+
+.mark-person-box {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border: 1.5px solid #b9c2b2;
+  border-radius: 5px;
+  background: #fff;
+  color: #fff;
+  transition: background 0.14s, border-color 0.14s;
+}
+
+.mark-person-chip.on .mark-person-box {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.mark-person-box svg {
+  display: block;
+}
+
+.mark-people-empty {
+  color: var(--muted);
+  font-size: 12.5px;
   white-space: nowrap;
 }
 
-.mark-panel-label svg {
-  display: block;
-  flex: none;
-}
-
-.mark-person-select,
 .mark-text-input {
-  width: 100%;
+  flex: 0 1 190px;
+  width: 190px;
   min-width: 0;
   min-height: 36px;
-  padding: 5px 10px;
+  padding: 5px 9px;
   border-color: #d5dbcf;
   border-radius: 10px;
   background: #fff;
@@ -7428,6 +7694,7 @@ onUnmounted(() => {
   box-shadow: inset 0 1px 2px rgba(24, 38, 26, 0.04);
 }
 
+/* 加入文字：手機只顯示圖示（壓縮文字框大小後，把空間留給人物勾選清單） */
 .mark-text-add {
   flex: none;
   min-height: 36px;
@@ -7679,11 +7946,10 @@ onUnmounted(() => {
   cursor: default;
 }
 
-/* 桌機版：人物下拉寬一點、面板間距寬一點 */
+/* 桌機版：面板間距寬一點，人物勾選清單多一點空間 */
 @media (min-width: 561px) {
   .mark-row-main {
-    grid-template-columns: auto minmax(140px, 220px) minmax(0, 1fr) auto;
-    gap: 8px 10px;
+    gap: 8px;
   }
 
   .mark-row-tools {
@@ -7711,20 +7977,27 @@ onUnmounted(() => {
     gap: 5px;
   }
 
-  .mark-panel-label {
-    gap: 2px;
-    font-size: 12px;
+  .mark-people {
+    gap: 4px;
   }
 
-  .mark-panel-label svg {
-    width: 13px;
-    height: 13px;
-  }
-
-  .mark-person-select,
-  .mark-text-input,
-  .mark-opacity-num {
+  .mark-person-chip {
     min-height: 38px;
+    padding: 0 9px 0 6px;
+    font-size: 13px;
+  }
+
+  .mark-text-input {
+    flex: 0 1 92px;
+    width: 92px;
+    min-height: 38px;
+    padding: 5px 8px;
+    font-size: 16px;
+  }
+
+  .mark-opacity-num {
+    min-height: 34px;
+    padding: 3px 2px;
     font-size: 16px;
   }
 
@@ -8269,8 +8542,21 @@ onUnmounted(() => {
     display: inline-flex;
   }
 
+  /* 手機／PWA 看圖：上下留白縮小一點、圖片區加高，能看到更多圖片內容 */
+  .viewer-body {
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .viewer-stage {
+    max-height: min(78vh, calc(100vh - 180px));
+    max-height: min(78vh, calc(100dvh - 180px));
+  }
+
+  /* 標記模式打開時圖片管理那一行收起來，省下的空間也給圖片 */
   .viewer.is-annotating .viewer-stage {
-    max-height: 40vh;
+    max-height: min(50vh, calc(100vh - 310px));
+    max-height: min(50vh, calc(100dvh - 310px));
   }
 }
 
@@ -8438,9 +8724,12 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
-.split-add-btn {
-  width: 38px;
-  padding: 0;
+/* 「＋」新增分配： hover／按下／手機黏住的 hover 都維持綠底白圖示，
+   不會被全域 .btn:hover（白底）蓋掉而讓圖示變白看不見 */
+.split-dialog .split-add-btn,
+.split-dialog .split-add-btn:hover:not(:disabled),
+.split-dialog .split-add-btn:active:not(:disabled),
+.split-dialog .split-add-btn:focus-visible:not(:disabled) {
   border-color: var(--accent);
   border-radius: 11px;
   background: var(--accent);
@@ -8448,9 +8737,26 @@ onUnmounted(() => {
   box-shadow: 0 3px 10px -2px rgba(47, 111, 78, 0.5);
 }
 
-.split-add-btn:hover {
+.split-dialog .split-add-btn {
+  width: 38px;
+  padding: 0;
+}
+
+.split-dialog .split-add-btn:hover:not(:disabled),
+.split-dialog .split-add-btn:active:not(:disabled) {
   border-color: var(--accent-dark);
   background: var(--accent-dark);
+  color: #fff;
+}
+
+.split-dialog .split-add-btn:active:not(:disabled) {
+  transform: none;
+  box-shadow: 0 1px 4px rgba(47, 111, 78, 0.4);
+}
+
+.split-dialog .split-add-btn svg {
+  display: block;
+  color: #fff;
 }
 
 .split-empty {
@@ -8697,5 +9003,52 @@ onUnmounted(() => {
     width: 38px;
     min-height: 38px;
   }
+}
+
+/* ---------- 設定頁：看圖標記預設 ---------- */
+.mark-defaults {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+}
+
+.mark-default-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.mark-default-label {
+  flex: none;
+  min-width: 44px;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+
+.mark-default-row .mark-opacity-range {
+  flex: 1 1 140px;
+  max-width: 320px;
+}
+
+.mark-default-row .mark-swatches {
+  flex: 1 1 auto;
+  justify-content: flex-start;
+  gap: 6px;
+}
+
+.mark-default-preview {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 12px;
+  border: 2px solid #fff;
+  border-radius: 999px;
+  box-shadow: 0 0 0 1px rgba(24, 38, 26, 0.15), 0 2px 6px rgba(24, 38, 26, 0.18);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.25;
 }
 </style>

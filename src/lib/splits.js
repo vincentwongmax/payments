@@ -226,12 +226,17 @@ export function validateSplitDraft(rows, amount) {
   const perCents = new Map()
   for (const row of rows ?? []) {
     const ev = evalAmountExpression(row?.amountText)
-    const valid = ev.ok && ev.value > 0 && (row?.beneficiaryIds?.length ?? 0) > 0
+    const hasAmount = ev.ok && ev.value > 0
+    const valid = hasAmount && (row?.beneficiaryIds?.length ?? 0) > 0
     if (!valid) allValid = false
-    if (valid) {
+    /* 合計／誤差金額：只要金額算得出來就先算進去（即使受益人名單還沒填好），
+       這樣「有列沒填好」時顯示的誤差金額才跟畫面上打的數字一致 */
+    if (hasAmount) {
       totalCents += toCents(ev.value)
-      for (const share of splitRowShares({ beneficiaryIds: row.beneficiaryIds, amount: ev.value })) {
-        perCents.set(share.personId, (perCents.get(share.personId) ?? 0) + toCents(share.amount))
+      if (valid) {
+        for (const share of splitRowShares({ beneficiaryIds: row.beneficiaryIds, amount: ev.value })) {
+          perCents.set(share.personId, (perCents.get(share.personId) ?? 0) + toCents(share.amount))
+        }
       }
     }
     list.push({ ...row, eval: ev, valid })

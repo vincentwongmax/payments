@@ -84,6 +84,9 @@ import {
   createPersonMark,
   createTextMark,
   DEFAULT_MARK_OPACITY,
+  DEFAULT_NEW_MARK_COLOR,
+  DEFAULT_NEW_MARK_OPACITY,
+  DEFAULT_NEW_MARK_TEXT_COLOR,
   DEFAULT_TEXT_BG,
   DEFAULT_TEXT_COLOR,
   DEFAULT_PERSON_TEXT_COLOR,
@@ -98,6 +101,7 @@ import {
   moveMarkBy,
   normalizeHexColor,
   normalizeMark,
+  normalizeMarkDefaults,
   normalizeMarks,
   PERSON_MARK,
   PICKER_COLORS,
@@ -1577,6 +1581,27 @@ const colorRestored = await fromBackup(colorBackup, decode)
 assert.equal(colorRestored.records[0].marks[0].color, '#112233')
 assert.equal(colorRestored.records[0].marks[0].textColor, '#ffeedd')
 
+/* 新標記的預設外觀：55%、紅底、白字（可在設定頁改）；缺值或壞值回到這組預設 */
+assert.equal(DEFAULT_NEW_MARK_OPACITY, 55)
+assert.equal(DEFAULT_NEW_MARK_COLOR, '#d64545')
+assert.equal(DEFAULT_NEW_MARK_TEXT_COLOR, '#ffffff')
+assert.deepEqual(normalizeMarkDefaults(undefined), { opacity: 55, color: '#d64545', textColor: '#ffffff' })
+assert.deepEqual(normalizeMarkDefaults(null), { opacity: 55, color: '#d64545', textColor: '#ffffff' })
+assert.deepEqual(normalizeMarkDefaults({}), { opacity: 55, color: '#d64545', textColor: '#ffffff' })
+assert.deepEqual(normalizeMarkDefaults({ opacity: 80, color: '#2f6fdc', textColor: '#FFF' }), {
+  opacity: 80,
+  color: '#2f6fdc',
+  textColor: '#ffffff',
+})
+assert.equal(normalizeMarkDefaults({ opacity: 0 }).opacity, 1, '低於 1 拉回 1')
+assert.equal(normalizeMarkDefaults({ opacity: 200 }).opacity, 100, '高於 100 拉回 100')
+assert.equal(normalizeMarkDefaults({ opacity: '' }).opacity, 55, '空字串回到預設 55')
+assert.equal(normalizeMarkDefaults({ opacity: 'abc' }).opacity, 55)
+assert.equal(normalizeMarkDefaults({ opacity: 72.6 }).opacity, 73, '四捨五入')
+assert.equal(normalizeMarkDefaults({ color: 'oops' }).color, '#d64545')
+assert.equal(normalizeMarkDefaults({ textColor: 'nope' }).textColor, '#ffffff')
+assert.equal(normalizeMarkDefaults({ color: '#abc' }).color, '#aabbcc')
+
 /* ---------- 金額運算式（+ - * / 括號） ---------- */
 const ev = (text) => evalAmountExpression(text)
 assert.equal(ev('100').value, 100)
@@ -1663,6 +1688,19 @@ assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '5-10' }], '300').allValid, false)
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '0' }], '300').allValid, false)
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: [], amountText: '300' }], '300').allValid, false)
+/* 有列沒填好（例如金額打了但沒選受益人）時，誤差金額還是用畫面上打的金額來算 */
+const missingBen = validateSplitDraft(
+  [
+    { id: 'r1', beneficiaryIds: ['vin'], amountText: '300' },
+    { id: 'r2', beneficiaryIds: [], amountText: '20' },
+  ],
+  '300',
+)
+assert.equal(missingBen.allValid, false)
+assert.equal(missingBen.total, 320, '打出來的金額先算進合計')
+assert.equal(missingBen.diff, 20, '誤差金額：超出 20')
+assert.equal(missingBen.perPerson.vin, 300, '受益人的小計只算填好的列')
+assert.equal(missingBen.matches, false)
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '' }], '300').allValid, false)
 assert.equal(validateSplitDraft([], '').matches, true, '沒有付款金額、沒有分配列：可以清空')
 assert.equal(validateSplitDraft([], '300').matches, false, '有付款金額但沒有分配列：不能儲存（尚差 300）')

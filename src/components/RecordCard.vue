@@ -1302,8 +1302,8 @@ function toggleBeneficiary(id) {
   gap: 3px;
   padding: 1px 6px;
   border-radius: 999px;
-  background: rgba(47, 111, 78, 0.14);
-  color: var(--accent-dark);
+  background: #fdecec;
+  color: #c62828;
   font-size: 11px;
   font-weight: 700;
   line-height: 1.35;

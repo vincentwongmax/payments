@@ -46,6 +46,10 @@ export const PICKER_COLORS = [
 export const DEFAULT_TEXT_BG = '#fff7cc'
 export const DEFAULT_TEXT_COLOR = '#3d3200'
 export const DEFAULT_PERSON_TEXT_COLOR = '#ffffff'
+/* 新標記的預設外觀（可在設定頁「看圖標記預設」修改）：55% 透明、紅底白字 */
+export const DEFAULT_NEW_MARK_OPACITY = 55
+export const DEFAULT_NEW_MARK_COLOR = '#d64545'
+export const DEFAULT_NEW_MARK_TEXT_COLOR = '#ffffff'
 
 const clamp = (n, min, max) => Math.min(max, Math.max(min, n))
 const round = (n, digits) => Number(n.toFixed(digits))
@@ -82,6 +86,16 @@ export function clampMarkOpacity(value) {
   const n = Number(value)
   if (!Number.isFinite(n)) return DEFAULT_MARK_OPACITY
   return Math.round(clamp(n, MIN_MARK_OPACITY, MAX_MARK_OPACITY))
+}
+
+/** 把設定頁存下來的「新標記預設外觀」整理乾淨；缺值或壞值回到預設（55%、紅底、白字） */
+export function normalizeMarkDefaults(raw) {
+  const opacity = raw?.opacity === '' || raw?.opacity == null ? NaN : Number(raw.opacity)
+  return {
+    opacity: Number.isFinite(opacity) ? clampMarkOpacity(opacity) : DEFAULT_NEW_MARK_OPACITY,
+    color: normalizeHexColor(raw?.color) || DEFAULT_NEW_MARK_COLOR,
+    textColor: normalizeHexColor(raw?.textColor) || DEFAULT_NEW_MARK_TEXT_COLOR,
+  }
 }
 
 /** 這個人物用哪個顏色（同一 id 永遠一樣） */
