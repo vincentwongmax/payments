@@ -194,11 +194,15 @@ export function normalizeSplitDraftRows(list) {
           .filter(Boolean),
       ),
     ]
+    /* billPersonId：這一列是由看圖標記的金額輸入自動產生，對應的人物 id。
+       保留這個欄位才能在新開看圖時把金額／備註讀回標記金額輸入列。 */
+    const billPersonId = String(raw.billPersonId ?? '').trim()
     out.push({
       id,
       beneficiaryIds,
       amountText: String(raw.amountText ?? '').slice(0, SPLIT_EXPR_MAX),
       content: String(raw.content ?? '').slice(0, SPLIT_CONTENT_MAX),
+      ...(billPersonId ? { billPersonId } : {}),
     })
   }
   return out

@@ -1828,13 +1828,15 @@ assert.match(randomShareCode(), /^[A-Z]{3}$/, '隨機碼是 3 位大寫字母')
 const draftRows = normalizeSplitDraftRows([
   { id: 'd1', beneficiaryIds: ['a', 'a', 'b'], amountText: '20+', content: ' 未完成 ' },
   { id: 'd2', beneficiaryIds: [], amountText: '', content: '' },
+  { id: 'd3', beneficiaryIds: ['c'], amountText: '30', content: '標記同步', billPersonId: 'c' },
   'bad',
 ])
-assert.equal(draftRows.length, 2)
+assert.equal(draftRows.length, 3)
 assert.deepEqual(draftRows[0].beneficiaryIds, ['a', 'b'])
 assert.equal(draftRows[0].amountText, '20+', '保留原始（還沒填好）的金額字串')
 assert.equal(draftRows[0].content, ' 未完成 ')
 assert.deepEqual(draftRows[1].beneficiaryIds, [])
+assert.equal(draftRows[2].billPersonId, 'c', '標記金額自動產生的列保留 billPersonId')
 assert.deepEqual(normalizeSplitDraftRows(null), [])
 assert.deepEqual(
   splitsFromDraftRows([
