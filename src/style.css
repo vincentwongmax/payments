@@ -270,6 +270,25 @@ body:has(dialog[open]) {
   overflow: hidden;
 }
 
+/*
+ * 永久規則：任何對話框（尤其「分配金額」頁面）打開時，背景那一頁不能滑動。
+ * 除了上面的 :has(dialog[open])，App.vue 打開分配頁面時還會替 html／body 加上
+ * .modal-scroll-lock（body 固定住、關閉時還原原本的捲動位置），
+ * iOS／PWA 上背景也完全不會跟著滑。
+ */
+html.modal-scroll-lock,
+body.modal-scroll-lock {
+  overflow: hidden !important;
+  overscroll-behavior: none;
+}
+
+body.modal-scroll-lock {
+  position: fixed;
+  left: 0;
+  right: 0;
+  width: 100%;
+}
+
 .dialog-head {
   padding: 18px 20px 0;
   font-size: 17px;

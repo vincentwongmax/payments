@@ -3,9 +3,9 @@
  *
  * 每一列：{ id, beneficiaryIds: [...], amountText: '100+50', amount: 150, content: '...' }
  *   - 金額輸入框支援 + - * / 與括號（也接受全形括號、× ÷ −），存檔時記下算出來的金額
- *   - 一列選了多位受益人時，這一列的金額平分給他們（以「分」為單位，餘數依序分給前面的人）
+ *   - 一列選了多位受益人時，這一列的金額平分給他們（每人四捨五入到小數 2 位，例：20/3 → 6.67）
  *   - 所有列的金額總和一定要等於記錄的付款金額
- *   - 匯出文字時，付錢人自己那一筆省略，其餘每位受益人各一筆
+ *   - 匯出文字時，同一位受益人的多筆分配合併成一列，付錢人自己那一筆省略
  * 這裡只放純邏輯（不碰瀏覽器 API），方便測試。
  */
 import { uid } from './util.js'
@@ -174,19 +174,60 @@ export function normalizeSplits(list) {
   return out
 }
 
-/** 一列選了多位受益人時，把這一列的金額平分（以「分」為單位，餘數依序分給前面的人） */
+/**
+ * 未完成的分配草稿（關掉分配頁面時保留）：保留每一列的原始輸入（包含還沒填好的列），
+ * 讓使用者可以來回修改；格式跟正式分配列一樣，只是不驗證、不丟掉壞資料。
+ */
+export function normalizeSplitDraftRows(list) {
+  if (!Array.isArray(list)) return []
+  const seen = new Set()
+  const out = []
+  for (const raw of list) {
+    if (!raw || typeof raw !== 'object') continue
+    let id = String(raw.id || uid())
+    if (seen.has(id)) id = uid()
+    seen.add(id)
+    const beneficiaryIds = [
+      ...new Set(
+        (Array.isArray(raw.beneficiaryIds) ? raw.beneficiaryIds : [])
+          .map((v) => String(v ?? ''))
+          .filter(Boolean),
+      ),
+    ]
+    out.push({
+      id,
+      beneficiaryIds,
+      amountText: String(raw.amountText ?? '').slice(0, SPLIT_EXPR_MAX),
+      content: String(raw.content ?? '').slice(0, SPLIT_CONTENT_MAX),
+    })
+  }
+  return out
+}
+
+/** 把通過驗證的草稿列轉成正式分配（只留下有效列） */
+export function splitsFromDraftRows(rows) {
+  const out = []
+  for (const row of rows ?? []) {
+    const ev = evalAmountExpression(row?.amountText)
+    const split = normalizeSplit({
+      id: row?.id,
+      beneficiaryIds: row?.beneficiaryIds,
+      amountText: String(row?.amountText ?? '').trim(),
+      amount: ev.ok ? ev.value : 0,
+      content: row?.content,
+    })
+    if (split) out.push(split)
+  }
+  return out
+}
+
+/** 一列選了多位受益人時，把這一列的金額平分給他們（每人四捨五入到小數 2 位，例：20/3 → 6.67） */
 export function splitRowShares(split) {
   const ids = [...new Set(split?.beneficiaryIds ?? [])]
   const amount = round2(Number(split?.amount) || 0)
   if (!ids.length || !(amount > 0)) return []
-  const cents = toCents(amount)
-  const base = Math.floor(cents / ids.length)
-  let rem = cents - base * ids.length
-  return ids.map((personId) => {
-    const extra = rem > 0 ? 1 : 0
-    if (rem > 0) rem -= 1
-    return { personId, amount: (base + extra) / 100 }
-  })
+  const share = round2(amount / ids.length)
+  return ids.map((personId) => ({ personId, amount: share }))
 }
 
 /** 每位受益人的合計金額：{ [personId]: 金額 } */
@@ -268,24 +309,49 @@ export function equalSplitRows(amount, personIds) {
 }
 
 /**
- * 匯出文字用：把分配拆成一筆一筆（每位受益人一筆）。
- * 付錢人自己那一筆（收款人也是受益人）省略，不用匯出。
+ * 匯出文字用：把同一位受益人在多筆分配列的金額合併成「每位受益人一列」
+ * （一張單同一個受益人只會有一筆記錄）。付錢人自己那一列省略。
+ * parts 是這位受益人在各分配列的份額（金額＋內容），用來產生備注裡的
+ * {20+6.67} 與 {B物品+D物品}。
  */
 export function exportSplitRows(record) {
   const payerId = record?.payerId ?? ''
-  const rows = []
+  const order = []
+  const map = new Map()
   for (const split of record?.splits ?? []) {
     for (const share of splitRowShares(split)) {
       if (payerId && share.personId === payerId) continue
-      rows.push({ personId: share.personId, amount: share.amount, content: split.content ?? '' })
+      let entry = map.get(share.personId)
+      if (!entry) {
+        entry = { personId: share.personId, cents: 0, parts: [] }
+        map.set(share.personId, entry)
+        order.push(entry)
+      }
+      entry.cents += toCents(share.amount)
+      entry.parts.push({ amount: share.amount, content: split.content ?? '' })
     }
   }
-  return rows
+  return order.map((e) => ({ personId: e.personId, amount: e.cents / 100, parts: e.parts }))
 }
 
-/** 匯出文字的備注：原始備注＋這筆分配的內容（用｜接起來，方便對回原本那一筆） */
-export function splitExportNote(note, content) {
-  return [String(note ?? '').trim(), String(content ?? '').trim()].filter(Boolean).join('｜')
+/** 系統產生的 3 位隨機碼（A–Z），用來標示同一筆記錄來源 */
+export function randomShareCode() {
+  return Array.from({ length: 3 }, () => String.fromCharCode(65 + Math.floor(Math.random() * 26))).join('')
+}
+
+/**
+ * 合併後的匯出備注：原始備注{份額加總} {內容項目}{代碼 第幾筆/總筆數}
+ * 例：廢水{20+6.67} {B物品+D物品}{ABC1/2}
+ */
+export function splitExportNote(note, parts, code = '', index = 1, total = 1) {
+  const base = String(note ?? '').trim()
+  const list = Array.isArray(parts) ? parts : []
+  const shares = list.map((p) => formatAmount(p.amount)).join('+')
+  const items = [...new Set(list.map((p) => String(p.content ?? '').trim()).filter(Boolean))].join('+')
+  let out = `${base}{${shares}}`
+  if (items) out += ` {${items}}`
+  if (code) out += `{${code}${index}/${total}}`
+  return out
 }
 
 /** 主頁受益人變動時：把已經不是受益人的分配列清掉（整列沒人就整列刪除） */

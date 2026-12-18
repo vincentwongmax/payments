@@ -41,12 +41,13 @@ import {
 import {
   equalSplitRows,
   formatAmount,
-  normalizeSplit,
+  normalizeSplitDraftRows,
   normalizeSplits,
   pruneSplits,
   remapSplitPersons,
   SPLIT_CONTENT_MAX,
   SPLIT_EXPR_MAX,
+  splitsFromDraftRows,
   validateSplitDraft,
 } from './lib/splits.js'
 import { mergeParsed, parsePaymentText, pickDate, pickDefaultAmount, preloadOcr, recognizePasses } from './lib/ocr.js'
@@ -229,6 +230,12 @@ async function removePerson(person) {
     r.beneficiaryIds = r.beneficiaryIds.filter((id) => id !== person.id)
     /* 分配列裡如果還有這個人，一起清掉（防禦性） */
     if (r.splits?.length) r.splits = pruneSplits(r.splits, r.beneficiaryIds)
+    if (r.splitDraft?.length) {
+      r.splitDraft = r.splitDraft.map((row) => ({
+        ...row,
+        beneficiaryIds: (row.beneficiaryIds ?? []).filter((id) => id !== person.id),
+      }))
+    }
   })
 }
 
@@ -439,8 +446,10 @@ async function mergeInto() {
   records.value.forEach((r) => {
     if (r.payerId === source.id) r.payerId = target.id
     r.beneficiaryIds = [...new Set(r.beneficiaryIds.map((id) => (id === source.id ? target.id : id)))]
-    /* 金額分配列裡的人物 id 也要一起換過去 */
-    if (r.splits?.length) r.splits = remapSplitPersons(r.splits, new Map([[source.id, target.id]]))
+    /* 金額分配列裡的人物 id 也要一起換過去（含未完成草稿） */
+    const personMap = new Map([[source.id, target.id]])
+    if (r.splits?.length) r.splits = remapSplitPersons(r.splits, personMap)
+    if (r.splitDraft?.length) r.splitDraft = remapSplitPersons(r.splitDraft, personMap)
   })
 
   /* 看圖上的「人物標記」也要跟著換成合併後的人物（名字與顏色一起更新；
@@ -1138,6 +1147,13 @@ async function editPlainCell(record, key) {
     if (!picked) return
     record.beneficiaryIds = persons.value.filter((p) => picked[p.id]).map((p) => p.id)
     if (record.splits?.length) record.splits = pruneSplits(record.splits, record.beneficiaryIds)
+    if (record.splitDraft?.length) {
+      const allowed = new Set(record.beneficiaryIds)
+      record.splitDraft = record.splitDraft.map((row) => ({
+        ...row,
+        beneficiaryIds: (row.beneficiaryIds ?? []).filter((id) => allowed.has(id)),
+      }))
+    }
     return
   }
 
@@ -1425,10 +1441,6 @@ async function renameSource(current) {
 async function renameSourceFrom(record) {
   if (record?.locked && !(await unlockToEdit(record))) return
   await renameSource(record?.source || DEFAULT_SOURCE)
-}
-
-function dismissNotices() {
-  actionNotice.value = ''
 }
 
 /**
@@ -2482,7 +2494,7 @@ function retryOcr(record) {
 /* 元件或非同步流程出錯時，直接在畫面上說出來（不然會像「卡住」，得 F5） */
 function onAppError(event) {
   const message = event?.detail?.message ?? '未知錯誤'
-  actionNotice.value = `程式發生錯誤（畫面可能沒有更新）：${message}\n如果剛剛上傳／貼上的圖片沒出現，請按下面「知道了」後再試一次；再不行就重新整理。`
+  actionNotice.value = `程式發生錯誤（畫面可能沒有更新）：${message}\n如果剛剛上傳／貼上的圖片沒出現，請再試一次；再不行就重新整理。`
 }
 
 /* ---------- 看圖（一筆記錄可以有很多張） ---------- */
@@ -3215,21 +3227,49 @@ function splitShowCalc(row) {
   return /[+\-*/()（）×÷−＋]/.test(text)
 }
 
+/* 打開分配頁面時把背景頁面鎖住（不能用捲動，iOS／PWA 也一樣） */
+let splitScrollY = 0
+function lockBackgroundScroll() {
+  splitScrollY = window.scrollY || document.documentElement.scrollTop || 0
+  document.documentElement.classList.add('modal-scroll-lock')
+  document.body.classList.add('modal-scroll-lock')
+  document.body.style.top = `-${splitScrollY}px`
+}
+
+function unlockBackgroundScroll() {
+  if (!document.body.classList.contains('modal-scroll-lock')) return
+  document.documentElement.classList.remove('modal-scroll-lock')
+  document.body.classList.remove('modal-scroll-lock')
+  document.body.style.top = ''
+  window.scrollTo(0, splitScrollY)
+}
+
 function openSplitDialog(record) {
   if (!record || record.locked) return
   record.splits = normalizeSplits(record.splits)
-  const existing = record.splits
-  const draft = existing.length
-    ? existing.map((s) => ({
-        id: s.id,
-        beneficiaryIds: [...s.beneficiaryIds],
-        amountText: s.amountText,
-        content: s.content,
-        open: false,
-      }))
-    : equalSplitRows(record.amount, record.beneficiaryIds ?? []).map((row) => ({ ...row, open: false }))
+  /* 上次沒填完就關掉的草稿（保留所有輸入）優先載入；沒有草稿才用已完成的分配或平均預填 */
+  record.splitDraft = normalizeSplitDraftRows(record.splitDraft)
+  let draft
+  if (record.splitDraft.length) {
+    draft = record.splitDraft.map((row) => ({
+      ...row,
+      beneficiaryIds: [...row.beneficiaryIds],
+      open: false,
+    }))
+  } else if (record.splits.length) {
+    draft = record.splits.map((s) => ({
+      id: s.id,
+      beneficiaryIds: [...s.beneficiaryIds],
+      amountText: s.amountText,
+      content: s.content,
+      open: false,
+    }))
+  } else {
+    draft = equalSplitRows(record.amount, record.beneficiaryIds ?? []).map((row) => ({ ...row, open: false }))
+  }
   splitRecord.value = record
   splitDraft.value = draft
+  lockBackgroundScroll()
   nextTick(() => splitDialogEl.value?.showModal())
 }
 
@@ -3237,9 +3277,52 @@ function closeSplitDialog() {
   splitDialogEl.value?.close()
 }
 
+/*
+ * 關掉分配頁面（✕／關閉／Esc 都算）：不清空資料。
+ *   - 每列都填好而且總和等於付款金額 → 直接存成完成的分配
+ *   - 還沒填好 → 存成未完成草稿（record.splitDraft），主頁付款金額旁會顯示「未完成」
+ */
+function persistSplitOnClose(record, draft) {
+  if (!record) return
+  const rows = normalizeSplitDraftRows(draft)
+  if (!rows.length) {
+    if (record.splitDraft?.length) record.splitDraft = []
+    return
+  }
+  const v = validateSplitDraft(rows, record.amount)
+  if (v.matches) {
+    record.splits = splitsFromDraftRows(rows)
+    record.splitDraft = []
+  } else {
+    record.splitDraft = rows.map((row) => ({ ...row, beneficiaryIds: [...row.beneficiaryIds] }))
+  }
+}
+
 function onSplitDialogClosed() {
+  const record = splitRecord.value
+  const draft = splitDraft.value
+  if (record) persistSplitOnClose(record, draft)
   splitRecord.value = null
   splitDraft.value = []
+  unlockBackgroundScroll()
+}
+
+/* 金額輸入框右邊的小 ×：清空這一列的金額，游標留在欄位裡 */
+function clearSplitAmount(row) {
+  row.amountText = ''
+  nextTick(() => {
+    const input = splitListEl.value?.querySelector(
+      `.split-row[data-split-id="${row.id}"] .split-amount-input`,
+    )
+    input?.focus?.()
+  })
+}
+
+/* 分配頁面裡的「圖片」按鈕：打開跟主頁同一個看圖頁面，不關閉分配頁面；關掉看圖後會回到分配頁面 */
+function openViewerFromSplit() {
+  const record = splitRecord.value
+  if (!record?.url) return
+  openViewer(record)
 }
 
 function toggleSplitPicker(row) {
@@ -3278,18 +3361,10 @@ function saveSplits() {
   const record = splitRecord.value
   const v = splitValidation.value
   if (!record || !v.matches) return
-  const saved = []
-  for (const row of v.rows) {
-    const split = normalizeSplit({
-      id: row.id,
-      beneficiaryIds: row.beneficiaryIds,
-      amountText: String(row.amountText ?? '').trim(),
-      amount: row.eval.value,
-      content: row.content,
-    })
-    if (split) saved.push(split)
-  }
-  record.splits = saved
+  record.splits = splitsFromDraftRows(splitDraft.value)
+  /* 完成後就不再有未完成草稿 */
+  record.splitDraft = []
+  splitDraft.value = []
   closeSplitDialog()
 }
 
@@ -3507,6 +3582,7 @@ function applyImport(incoming, decisions, sourceName) {
     for (const img of r.extraImages ?? []) remapMarksToPersons(img.marks)
     /* 金額分配列裡的人物也要換成對齊後的 id */
     if (r.splits?.length) r.splits = remapSplitPersons(normalizeSplits(r.splits), idMap)
+    if (r.splitDraft?.length) r.splitDraft = remapSplitPersons(normalizeSplitDraftRows(r.splitDraft), idMap)
     records.value.push({
       ...r,
       seq: nextSeq(),
@@ -3926,6 +4002,11 @@ function serializeRecord(r) {
     marks: normalizeMarks(r.marks).map((m) => ({ ...m })),
     /* 受益人金額分配：跟著記錄一起存 */
     splits: normalizeSplits(r.splits).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] })),
+    /* 未完成的分配草稿（關掉分配頁面時保留，主頁付款金額旁顯示「未完成」） */
+    splitDraft: normalizeSplitDraftRows(r.splitDraft).map((s) => ({
+      ...s,
+      beneficiaryIds: [...s.beneficiaryIds],
+    })),
     payerId: r.payerId,
     beneficiaryIds: [...r.beneficiaryIds],
     /* 人物名字的快照：人物不見時才有辦法把他補回來（見 lib/persons.js） */
@@ -4191,6 +4272,7 @@ function applySheetData(recs, ps) {
         extraImages,
         marks: normalizeMarks(r.marks),
         splits: normalizeSplits(r.splits),
+        splitDraft: normalizeSplitDraftRows(r.splitDraft),
         ocrStatus: r.ocrStatus === 'running' ? 'pending' : r.ocrStatus,
       }
     })
@@ -4548,6 +4630,7 @@ onUnmounted(() => {
   document.removeEventListener('click', onPageClick)
   clearInterval(nowTimer)
   window.removeEventListener('app-error', onAppError)
+  unlockBackgroundScroll()
 })
 </script>
 
@@ -4581,11 +4664,6 @@ onUnmounted(() => {
           </button>
         </div>
       </header>
-
-      <p v-if="backupNotice" class="notice">
-        {{ backupNotice }}
-        <button type="button" class="link" @click="backupNotice = ''">知道了</button>
-      </p>
 
       <!-- 分頁管理：每個分頁有自己的人物與付款記錄（其他設定共用） -->
       <section class="card">
@@ -4651,10 +4729,6 @@ onUnmounted(() => {
             <p class="hint">
               「匯出全部分頁」會把每個分頁都放進同一個備份檔；「匯入備份」跟主畫面的「匯入」一樣，
               會把檔案裡的資料<strong>全部併進目前的分頁</strong>（不會自動分成好幾個分頁）。
-            </p>
-            <p v-if="backupNotice" class="notice">
-              {{ backupNotice }}
-              <button type="button" class="link" @click="backupNotice = ''">知道了</button>
             </p>
           </div>
         </details>
@@ -5085,10 +5159,6 @@ onUnmounted(() => {
                 QR CODE 匯入
               </button>
             </div>
-            <p v-if="qrStatus" class="notice">
-              {{ qrStatus }}
-              <button type="button" class="link" @click="qrStatus = ''">知道了</button>
-            </p>
           </section>
             </div>
           </div>
@@ -5294,11 +5364,6 @@ onUnmounted(() => {
       />
     </header>
 
-    <p v-if="backupNotice" class="notice">
-      {{ backupNotice }}
-      <button type="button" class="link" @click="backupNotice = ''">知道了</button>
-    </p>
-
     <p v-if="storageError" class="alert">{{ storageError }}</p>
 
     <!-- 網址加 ?paste=1 才會出現：貼上測試頁（每一步都會寫出來，並且真的新增記錄） -->
@@ -5435,11 +5500,6 @@ onUnmounted(() => {
           <button type="button" class="btn btn-icon" @click="runOcr">繼續辨識</button>
         </div>
       </div>
-
-      <p v-if="actionNotice" class="notice">
-        {{ actionNotice }}
-        <button type="button" class="link" @click="dismissNotices">知道了</button>
-      </p>
 
       <p v-if="!records.length" class="empty">
         還沒有記錄。可以「上傳圖片」一次選多張、「貼上圖片」貼上剪貼簿的截圖，或「新增記錄」自己填。
@@ -6190,18 +6250,51 @@ onUnmounted(() => {
         <div ref="splitListEl" class="split-body">
           <div class="split-list-head">
             <span class="split-list-title">分配明細（{{ splitDraft.length }} 筆）</span>
-            <!-- ＋ 圖示：按一次就新增一列（受益人／金額／內容） -->
-            <button
-              type="button"
-              class="btn btn-icon split-add-btn"
-              aria-label="新增分配"
-              title="新增分配"
-              @click="addSplitRow"
-            >
-              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-            </button>
+            <div class="split-head-actions">
+              <!-- 打開跟主頁同一個看圖頁面（不關閉分配頁面；關掉看圖後會回到分配頁面） -->
+              <button
+                type="button"
+                class="btn btn-icon split-image-btn"
+                :disabled="!splitRecord.url"
+                :title="
+                  splitRecord.url
+                    ? imageCount(splitRecord) > 1
+                      ? `這筆有 ${imageCount(splitRecord)} 張圖片`
+                      : '看圖片'
+                    : '這筆還沒有圖片'
+                "
+                @click="openViewerFromSplit"
+              >
+                {{ splitRecord.url ? '圖片' : '無圖' }}
+                <svg
+                  v-if="splitRecord.url && imageCount(splitRecord) > 1"
+                  viewBox="0 0 24 24"
+                  width="14"
+                  height="14"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <rect x="9" y="3" width="12" height="12" rx="2" />
+                  <path d="M15 21H5a2 2 0 0 1-2-2V9" />
+                </svg>
+              </button>
+              <!-- ＋ 圖示：按一次就新增一列（受益人／金額／內容） -->
+              <button
+                type="button"
+                class="btn btn-icon split-add-btn"
+                aria-label="新增分配"
+                title="新增分配"
+                @click="addSplitRow"
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+              </button>
+            </div>
           </div>
 
           <p v-if="!splitDraft.length" class="split-empty">按右上角 ＋ 新增一筆分配</p>
@@ -6210,6 +6303,7 @@ onUnmounted(() => {
             v-for="(row, idx) in splitDraft"
             :key="row.id"
             class="split-row"
+            :data-split-id="row.id"
             :class="{
               'has-error':
                 splitRowInfo.get(row.id) &&
@@ -6243,26 +6337,41 @@ onUnmounted(() => {
             </div>
 
             <div class="split-amount-wrap">
-              <input
-                v-model="row.amountText"
-                class="input split-amount-input"
-                :class="{
-                  'is-invalid':
-                    splitRowInfo.get(row.id) &&
-                    !splitRowInfo.get(row.id).eval.ok &&
-                    !!row.amountText.trim(),
-                }"
-                type="text"
-                inputmode="text"
-                autocomplete="off"
-                autocapitalize="off"
-                autocorrect="off"
-                spellcheck="false"
-                :maxlength="SPLIT_EXPR_MAX"
-                placeholder="0.00"
-                aria-label="金額（可用 + - * / 括號）"
-                title="金額：可以直接打數字，也可以用 + - * / 與括號計算"
-              />
+              <div class="split-amount-box">
+                <input
+                  v-model="row.amountText"
+                  class="input split-amount-input"
+                  :class="{
+                    'is-invalid':
+                      splitRowInfo.get(row.id) &&
+                      !splitRowInfo.get(row.id).eval.ok &&
+                      !!row.amountText.trim(),
+                  }"
+                  type="text"
+                  inputmode="text"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                  :maxlength="SPLIT_EXPR_MAX"
+                  placeholder="0.00"
+                  aria-label="金額（可用 + - * / 括號）"
+                  title="金額：可以直接打數字，也可以用 + - * / 與括號計算"
+                />
+                <!-- 輸入框右手邊的小型清空按鈕 -->
+                <button
+                  type="button"
+                  class="split-amount-clear"
+                  :disabled="!row.amountText"
+                  aria-label="清空金額"
+                  title="清空金額"
+                  @click="clearSplitAmount(row)"
+                >
+                  <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6L6 18" />
+                  </svg>
+                </button>
+              </div>
               <span
                 v-if="splitShowCalc(row)"
                 class="split-calc"
@@ -6323,7 +6432,7 @@ onUnmounted(() => {
         </div>
 
         <div class="split-foot">
-          <button type="button" class="btn" @click="closeSplitDialog">取消</button>
+          <button type="button" class="btn" @click="closeSplitDialog">關閉</button>
           <button
             type="button"
             class="btn btn-primary"
@@ -8550,17 +8659,18 @@ onUnmounted(() => {
   .viewer[open] {
     display: flex;
     flex-direction: column;
-    height: calc(100vh - 24px);
-    height: calc(100dvh - 24px);
-    max-height: calc(100vh - 24px);
-    max-height: calc(100dvh - 24px);
+    height: calc(100vh - 12px);
+    height: calc(100dvh - 12px);
+    max-height: calc(100vh - 12px);
+    max-height: calc(100dvh - 12px);
     overflow: hidden;
   }
 
   .viewer-body {
     flex: 1 1 auto;
     min-height: 0;
-    padding: 8px;
+    /* 下面內距縮到 2px：最下面那一排按鈕往下移一點，圖片框也跟著大一點 */
+    padding: 6px 8px 2px;
     gap: 8px;
   }
 
@@ -8735,6 +8845,29 @@ onUnmounted(() => {
   font-weight: 600;
 }
 
+/* 右上角兩顆按鈕：看圖片（跟主頁的「圖片」按鈕一樣）在左、＋ 在右 */
+.split-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.split-image-btn {
+  min-height: 38px;
+  padding: 0 11px;
+  gap: 4px;
+  font-size: 13px;
+}
+
+.split-image-btn svg {
+  display: block;
+}
+
+.split-image-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 /* 「＋」新增分配： hover／按下／手機黏住的 hover 都維持綠底白圖示，
    不會被全域 .btn:hover（白底）蓋掉而讓圖示變白看不見 */
 .split-dialog .split-add-btn,
@@ -8882,13 +9015,58 @@ onUnmounted(() => {
   min-width: 0;
 }
 
+/* 金額輸入框＋右邊內嵌的小型清空按鈕 */
+.split-amount-box {
+  position: relative;
+  display: block;
+  min-width: 0;
+}
+
 .split-amount-input {
   width: 100%;
   min-height: 38px;
-  padding: 6px 9px;
+  padding: 6px 32px 6px 9px;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
   font-weight: 600;
+}
+
+.split-amount-clear {
+  position: absolute;
+  top: 50%;
+  right: 4px;
+  transform: translateY(-50%);
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.split-amount-clear svg {
+  display: block;
+}
+
+.split-amount-clear:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.split-amount-clear:disabled {
+  opacity: 0.3;
+  cursor: default;
+}
+
+@media (pointer: coarse) {
+  .split-amount-clear {
+    width: 30px;
+    height: 30px;
+  }
 }
 
 .split-amount-input.is-invalid {

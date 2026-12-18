@@ -277,6 +277,18 @@ const splitMismatch = computed(() => {
   const targetValue = Number.isFinite(target) && target > 0 ? target : 0
   return Math.abs(total - targetValue) >= 0.005
 })
+/* 分配頁面關掉時留下未完成草稿 → 「付款多少錢」輸入框顯示「未完成」標籤 */
+const hasUnfinishedSplit = computed(() => (r.value.splitDraft?.length ?? 0) > 0)
+
+/* 主頁受益人變動時，未完成草稿裡也把已不是受益人的人拿掉（列留著，使用者可以再選） */
+function pruneDraftBeneficiaries(allowed) {
+  if (!r.value.splitDraft?.length) return
+  const set = new Set(allowed)
+  r.value.splitDraft = r.value.splitDraft.map((row) => ({
+    ...row,
+    beneficiaryIds: (row.beneficiaryIds ?? []).filter((id) => set.has(id)),
+  }))
+}
 
 /* 這一筆有哪幾個欄位還沒填（用來把那幾個欄位框起來） */
 const miss = (key) => props.missFields.includes(key)
@@ -298,6 +310,7 @@ const allSelected = computed(
 function toggleAllBeneficiaries() {
   r.value.beneficiaryIds = allSelected.value ? [] : props.persons.map((p) => p.id)
   if (r.value.splits?.length) r.value.splits = pruneSplits(r.value.splits, r.value.beneficiaryIds)
+  pruneDraftBeneficiaries(r.value.beneficiaryIds)
 }
 
 function chooseAmount(a) {
@@ -322,6 +335,7 @@ function toggleBeneficiary(id) {
     list.splice(at, 1)
     /* 拿掉受益人時，他的金額分配列也一起拿掉（整列沒人就整列刪除） */
     if (r.value.splits?.length) r.value.splits = pruneSplits(r.value.splits, list)
+    pruneDraftBeneficiaries(list)
   }
 }
 </script>
@@ -527,7 +541,7 @@ function toggleBeneficiary(id) {
 
         <label class="field" :class="{ 'needs-field': miss('amount') }">
           <span class="lbl">付款多少錢{{ r.currency ? `（${r.currency}）` : '' }}</span>
-          <span class="amount-slot">
+          <span class="amount-slot" :class="{ 'has-unfinished': hasUnfinishedSplit }">
             <input
               ref="amountInputEl"
               :value="r.amount"
@@ -537,6 +551,10 @@ function toggleBeneficiary(id) {
               :disabled="locked"
               @input="onAmountInput"
             />
+            <!-- 分配頁面關掉時還有沒填完的草稿：輸入框裡多一個「未完成」標籤 -->
+            <span v-if="hasUnfinishedSplit" class="amount-unfinished" title="分配金額還沒填完，點受益人右邊的「更多」繼續">
+              未完成
+            </span>
             <!-- 清空金額：固定出現的小圖示，按了把金額清成空白（鎖定時不給按） -->
             <button
               type="button"
@@ -1088,6 +1106,28 @@ function toggleBeneficiary(id) {
 .amount-slot .amount {
   width: 100%;
   padding-right: 40px;
+}
+
+.amount-slot.has-unfinished .amount {
+  padding-right: 82px;
+}
+
+/* 分配還沒填完時，付款金額輸入框裡的小標籤（在清空按鈕左邊） */
+.amount-unfinished {
+  position: absolute;
+  top: 50%;
+  right: 38px;
+  transform: translateY(-50%);
+  padding: 1px 6px;
+  border: 1px solid #e8c98f;
+  border-radius: 999px;
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-size: 11px;
+  font-weight: 650;
+  line-height: 1.45;
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 .amount-clear-btn {

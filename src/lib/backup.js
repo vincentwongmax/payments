@@ -1,11 +1,13 @@
 /* 匯出／匯入：單一 JSON 檔，圖片以 base64 夾在裡面。
    toBackup / fromBackup 的圖片轉換由外部注入，方便測試。 */
 import { normalizeMarks } from './marks.js'
-import { normalizeSplits } from './splits.js'
+import { normalizeSplitDraftRows, normalizeSplits } from './splits.js'
 
 const cloneMarks = (marks) => normalizeMarks(marks).map((m) => ({ ...m }))
 const cloneSplits = (splits) =>
   normalizeSplits(splits).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] }))
+const cloneSplitDraft = (rows) =>
+  normalizeSplitDraftRows(rows).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] }))
 
 const APP_ID = 'payment-records'
 /* v2：備份檔裡改成 sheets: [{ name, persons, records }]（一個檔案可以裝多個分頁）
@@ -84,6 +86,8 @@ export async function toBackupSheet(sheet, encodeImage = blobToBase64) {
           marks: cloneMarks(r.marks),
           /* 受益人金額分配（舊資料沒有就是空陣列） */
           splits: cloneSplits(r.splits),
+          /* 未完成的分配草稿（關掉分配頁面時保留） */
+          splitDraft: cloneSplitDraft(r.splitDraft),
           image: typeof encoded === 'string' ? encoded : (encoded?.base64 ?? ''),
           images: extras,
         }
@@ -227,6 +231,7 @@ export async function fromBackup(payload, decodeImage = base64ToBlob) {
         note: raw.note ?? '',
         marks: cloneMarks(raw.marks),
         splits: cloneSplits(raw.splits),
+        splitDraft: cloneSplitDraft(raw.splitDraft),
       })
     }
   }

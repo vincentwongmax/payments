@@ -3,11 +3,12 @@
  * 直接貼到 Excel / Google 試算表就會自動分欄。
  * 純函式，方便測試。
  *
- * 有「受益人金額分配（splits）」的記錄：匯出時分開成多筆——
- *   每一位受益人的金額各一列（付錢人自己那一列省略），備注帶上原始備注與分配內容，
- *   方便對回原本那一筆；沒有分配的記錄照舊一列。
+ * 有「受益人金額分配（splits）」的記錄：匯出時分開成多筆，但同一位受益人在
+ * 多筆分配列的金額會合併成「一位受益人一列」（付錢人自己那一列省略），
+ * 備注帶上原始備注、份額加總、內容項目與 3 位隨機碼（標示同一筆記錄來源）。
+ * 沒有分配的記錄照舊一列。
  */
-import { exportSplitRows, formatAmount, splitExportNote } from './splits.js'
+import { exportSplitRows, formatAmount, randomShareCode, splitExportNote } from './splits.js'
 
 export const TEXT_COLUMNS = ['付錢人', '受益人', '錢', '備注', '付款時間']
 
@@ -40,16 +41,34 @@ export function recordCells(records, persons) {
   })
 }
 
+/** 產生同一批匯出裡不重複的 3 位代碼（正常情況用亂數；測試可注入固定產生器） */
+function nextShareCode(makeCode, used) {
+  let code = String(makeCode() ?? '').toUpperCase()
+  for (let tries = 0; tries < 30 && (!/^[A-Z]{3}$/.test(code) || used.has(code)); tries++) {
+    code = String(makeCode() ?? '').toUpperCase()
+  }
+  if (!/^[A-Z]{3}$/.test(code)) code = randomShareCode()
+  if (!used.has(code)) return code
+  /* 真的撞碼（例如注入的固定產生器）：改最後一個字母，保證同一批匯出不重複 */
+  const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+  for (let i = 0; i < 26; i++) {
+    const alt = `${code.slice(0, 2)}${letters[i]}`
+    if (!used.has(alt)) return alt
+  }
+  return code
+}
+
 /**
  * 把記錄轉成文字表。
  * 沒有分配：付錢人＝付款人的名字；受益人＝多個名字用逗號接起來（依名字排序）；錢＝付款金額。
- * 有分配：拆成多列（每位受益人一列，付錢人自己省略），錢＝那位受益人的金額，
- *         備注＝原始備注｜分配內容，付款時間不變。
+ * 有分配：每位受益人合併成一列（付錢人自己省略），錢＝合併後的金額，
+ *         備注＝原備注{份額+份額} {內容+內容}{代碼 第幾筆/總筆數}，付款時間不變。
  */
-export function recordsToText(records, persons) {
+export function recordsToText(records, persons, makeCode = randomShareCode) {
   const lines = [TEXT_COLUMNS.join('\t')]
   const byId = new Map((persons ?? []).map((p) => [p.id, p.name]))
   const nameOf = (id) => byId.get(id) ?? ''
+  const usedCodes = new Set()
 
   for (const r of records ?? []) {
     const splits = Array.isArray(r?.splits) ? r.splits : []
@@ -66,18 +85,22 @@ export function recordsToText(records, persons) {
       )
       continue
     }
+    const rows = exportSplitRows(r)
+    if (!rows.length) continue
     const payerName = nameOf(r?.payerId)
-    for (const row of exportSplitRows(r)) {
+    const code = nextShareCode(makeCode, usedCodes)
+    usedCodes.add(code)
+    rows.forEach((row, index) => {
       lines.push(
         [
           cell(payerName),
           cell(nameOf(row.personId)),
           cell(formatAmount(row.amount)),
-          cell(splitExportNote(r?.note, row.content)),
+          cell(splitExportNote(r?.note, row.parts, code, index + 1, rows.length)),
           cell(r?.paidAtText),
         ].join('\t'),
       )
-    }
+    })
   }
   return lines.join('\n')
 }

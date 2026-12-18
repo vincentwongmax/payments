@@ -118,12 +118,15 @@ import {
   exportSplitRows,
   formatAmount,
   normalizeSplit,
+  normalizeSplitDraftRows,
   normalizeSplits,
   pruneSplits,
+  randomShareCode,
   remapSplitPersons,
   splitExportNote,
   splitRowShares,
   splitTotal,
+  splitsFromDraftRows,
   targetAmount,
   validateSplitDraft,
 } from '../src/lib/splits.js'
@@ -582,6 +585,7 @@ const splitsBackup = await toBackup(
             { id: 's1', beneficiaryIds: ['p1'], amountText: '90', amount: 90, content: '自己的' },
             { id: 's2', beneficiaryIds: ['p2'], amountText: '70', amount: 70, content: '午餐' },
           ],
+          splitDraft: [{ id: 'd1', beneficiaryIds: ['p2'], amountText: '20+', content: '未完成草稿' }],
         },
       ],
     },
@@ -590,6 +594,7 @@ const splitsBackup = await toBackup(
 )
 assert.equal(splitsBackup.sheets[0].records[0].splits.length, 2, '分配要寫進備份')
 assert.equal(splitsBackup.sheets[0].records[0].splits[1].content, '午餐')
+assert.equal(splitsBackup.sheets[0].records[0].splitDraft[0].amountText, '20+', '未完成草稿要寫進備份')
 const splitsRestored = await fromBackup(splitsBackup, decode)
 assert.deepEqual(
   splitsRestored.records[0].splits.map((s) => [s.id, s.beneficiaryIds.join(','), s.amount, s.content]),
@@ -599,6 +604,12 @@ assert.deepEqual(
   ],
   '匯入後分配還在',
 )
+assert.deepEqual(
+  splitsRestored.records[0].splitDraft.map((d) => [d.id, d.beneficiaryIds.join(','), d.amountText, d.content]),
+  [['d1', 'p2', '20+', '未完成草稿']],
+  '匯入後未完成草稿還在',
+)
+assert.deepEqual(legacy.records[0].splitDraft, [], '舊備份沒有 splitDraft → 空陣列')
 
 /* ---------- 看圖標記（人物／文字）也要跟著備份來回 ---------- */
 const marksBackup = await toBackup(
@@ -1096,13 +1107,14 @@ assert.equal(recordsToText([], textPeople), '付錢人\t受益人\t錢\t備注\t
 /* 找不到名字（人物被刪掉）也不能炸 */
 assert.equal(recordsToText([{ payerId: 'gone', beneficiaryIds: ['gone'] }], textPeople).split('\n')[1], '\t\t\t\t')
 
-/* ---------- 匯出文字：有金額分配的記錄要分開成多筆 ---------- */
+/* ---------- 匯出文字：有金額分配的記錄合併成每位受益人一列（含份額、內容、代碼） ---------- */
 const splitPeople = [
   { id: 'vin', name: 'Vincent' },
   { id: 'ben', name: 'Ben' },
   { id: 'ken', name: 'Ken' },
   { id: 'alice', name: 'Alice' },
 ]
+const fixedCode = () => 'ABC'
 /* 例：總金額 300，Vincent 付錢，Vincent 用了 90、Ben 用了 70、Ken 用了 140
    → 3 筆裡 Vincent 自己那一筆省略，只匯出 2 筆（Ben 70、Ken 140） */
 const splitRecord = {
@@ -1117,25 +1129,27 @@ const splitRecord = {
     { id: 's3', beneficiaryIds: ['ken'], amountText: '140', amount: 140, content: '' },
   ],
 }
-const splitText = recordsToText([splitRecord], splitPeople)
+const splitText = recordsToText([splitRecord], splitPeople, fixedCode)
 const splitLines = splitText.split('\n')
 assert.equal(splitLines.length, 3, '表頭＋2 筆（付錢人自己那一筆省略）')
 assert.equal(
   splitLines[1],
-  'Vincent\tBen\t70\t晚餐｜Ben 的午餐\t2026-09-06 13:47',
-  '第一筆：付錢人、受益人、受益人的金額、備注（原備注｜分配內容）、付款時間',
+  'Vincent\tBen\t70\t晚餐{70} {Ben 的午餐}{ABC1/2}\t2026-09-06 13:47',
+  '第一筆：付錢人、受益人、合併金額、備注（原備注{份額} {內容}{代碼 1/2}）、付款時間',
 )
-assert.equal(splitLines[2], 'Vincent\tKen\t140\t晚餐\t2026-09-06 13:47', '第二筆：內容空白時備注只有原備注')
+assert.equal(splitLines[2], 'Vincent\tKen\t140\t晚餐{140}{ABC2/2}\t2026-09-06 13:47', '沒有內容時省略 {內容}；代碼相同')
 assert.ok(!splitText.includes('Vincent\tVincent'), '付錢人＝受益人的那一筆不匯出')
 
-/* 付錢人不是受益人 → 三位受益人都要匯出（3 筆） */
+/* 付錢人不是受益人 → 三位受益人都要匯出（3 筆，代碼 1/3、2/3、3/3） */
 const otherPayer = recordsToText(
   [{ ...splitRecord, payerId: 'alice', splits: splitRecord.splits.map((s) => ({ ...s })) }],
   splitPeople,
+  fixedCode,
 )
 assert.equal(otherPayer.split('\n').length, 4, '付錢人不是受益人：3 筆都匯出')
-assert.equal(otherPayer.split('\n')[1], 'Alice\tVincent\t90\t晚餐｜Vincent 的\t2026-09-06 13:47')
-assert.equal(otherPayer.split('\n')[3], 'Alice\tKen\t140\t晚餐\t2026-09-06 13:47')
+assert.equal(otherPayer.split('\n')[1], 'Alice\tVincent\t90\t晚餐{90} {Vincent 的}{ABC1/3}\t2026-09-06 13:47')
+assert.equal(otherPayer.split('\n')[2], 'Alice\tBen\t70\t晚餐{70} {Ben 的午餐}{ABC2/3}\t2026-09-06 13:47')
+assert.equal(otherPayer.split('\n')[3], 'Alice\tKen\t140\t晚餐{140}{ABC3/3}\t2026-09-06 13:47')
 
 /* 一列選了多位受益人（平分）→ 每位各一筆，付錢人自己那一筆省略 */
 const sharedRow = recordsToText(
@@ -1150,15 +1164,57 @@ const sharedRow = recordsToText(
     },
   ],
   splitPeople,
+  fixedCode,
 )
 assert.deepEqual(
   sharedRow.split('\n').slice(1),
   [
-    'Vincent\tBen\t100\t晚餐｜一起\t2026-09-06 13:47',
-    'Vincent\tKen\t100\t晚餐｜一起\t2026-09-06 13:47',
+    'Vincent\tBen\t100\t晚餐{100} {一起}{ABC1/2}\t2026-09-06 13:47',
+    'Vincent\tKen\t100\t晚餐{100} {一起}{ABC2/2}\t2026-09-06 13:47',
   ],
   '300 平分 3 人，Vincent 自己省略，Ben／Ken 各 100',
 )
+
+/* 同一受益人在多筆分配列 → 合併成一列（一張單一位受益人只有一筆） */
+const mergedRecord = {
+  payerId: 'vin',
+  beneficiaryIds: ['vin', 'ben', 'ken'],
+  amount: '100',
+  note: '廢水',
+  paidAtText: '2026-09-06 13:47',
+  splits: [
+    { id: 'm1', beneficiaryIds: ['vin'], amountText: '50', amount: 50, content: 'A物品' },
+    { id: 'm2', beneficiaryIds: ['ben'], amountText: '20', amount: 20, content: 'B物品' },
+    { id: 'm3', beneficiaryIds: ['ken'], amountText: '10', amount: 10, content: 'C物品' },
+    { id: 'm4', beneficiaryIds: ['vin', 'ben', 'ken'], amountText: '20', amount: 20, content: 'D物品' },
+  ],
+}
+const mergedText = recordsToText([mergedRecord], splitPeople, () => 'XYZ')
+const mergedLines = mergedText.split('\n')
+assert.equal(mergedLines.length, 3, '表頭＋2 筆（Vincent 是付款人省略；Ben、Ken 各合併成一筆）')
+assert.equal(
+  mergedLines[1],
+  'Vincent\tBen\t26.67\t廢水{20+6.67} {B物品+D物品}{XYZ1/2}\t2026-09-06 13:47',
+  'Ben：20 + 20/3(6.67) = 26.67，內容 B物品+D物品，代碼 1/2',
+)
+assert.equal(
+  mergedLines[2],
+  'Vincent\tKen\t16.67\t廢水{10+6.67} {C物品+D物品}{XYZ2/2}\t2026-09-06 13:47',
+  'Ken：10 + 20/3(6.67) = 16.67，內容 C物品+D物品，代碼 2/2',
+)
+assert.ok(!mergedText.includes('\tVincent\t'), '付款人 Vincent 不會出現在受益人欄')
+
+/* 預設的隨機碼：3 位大寫字母、同一筆記錄的每一列都一樣、不同筆不同碼 */
+const randomExport = recordsToText([mergedRecord, { ...mergedRecord, splits: mergedRecord.splits.map((s) => ({ ...s })) }], splitPeople)
+const randomLines = randomExport.split('\n').slice(1)
+assert.equal(randomLines.length, 4)
+const codeOf = (line) => /\{([A-Z]{3})\d+\/\d+\}/.exec(line)?.[1] ?? ''
+assert.match(codeOf(randomLines[0]), /^[A-Z]{3}$/)
+assert.equal(codeOf(randomLines[0]), codeOf(randomLines[1]), '同一筆記錄的列共用同一組代碼')
+assert.match(randomLines[0], new RegExp(`\\{${codeOf(randomLines[0])}1/2\\}`))
+assert.match(randomLines[1], new RegExp(`\\{${codeOf(randomLines[0])}2/2\\}`))
+assert.notEqual(codeOf(randomLines[0]), codeOf(randomLines[2]), '不同筆記錄用不同代碼')
+
 /* 沒有分配的記錄維持原本一列 */
 assert.equal(
   recordsToText([{ ...splitRecord, splits: [] }], splitPeople).split('\n').length,
@@ -1639,16 +1695,17 @@ assert.equal(targetAmount('abc'), 0)
 const share3 = splitRowShares({ beneficiaryIds: ['a', 'b', 'c'], amount: 100 })
 assert.deepEqual(
   share3.map((s) => s.amount),
-  [33.34, 33.33, 33.33],
-  '100 平分 3 人：餘數給前面的人，總和還是 100',
+  [33.33, 33.33, 33.33],
+  '100 平分 3 人：每人四捨五入到小數 2 位（33.33）',
 )
-assert.equal(
-  share3.reduce((s, x) => s + x.amount, 0).toFixed(2),
-  '100.00',
+assert.deepEqual(
+  splitRowShares({ beneficiaryIds: ['a', 'b', 'c'], amount: 20 }).map((s) => s.amount),
+  [6.67, 6.67, 6.67],
+  '20 平分 3 人 → 每人 6.67（匯出範例的 20+6.67）',
 )
 assert.deepEqual(
   splitRowShares({ beneficiaryIds: ['a', 'b'], amount: 0.05 }).map((s) => s.amount),
-  [0.03, 0.02],
+  [0.03, 0.03],
 )
 assert.deepEqual(splitRowShares({ beneficiaryIds: [], amount: 100 }), [])
 
@@ -1717,26 +1774,77 @@ assert.deepEqual(equalSplitRows('300', ['vin', 'ben']).map((r) => r.amountText),
 assert.deepEqual(equalSplitRows('', ['vin']).map((r) => r.amountText), [''], '沒有付款金額時金額留空')
 assert.deepEqual(equalSplitRows('300', []), [])
 
-/* 匯出拆分：付錢人自己省略；多選受益人平分 */
+/* 匯出拆分：付錢人自己省略；同一位受益人的多筆分配合併成一列（parts 記份額與內容） */
 assert.deepEqual(
   exportSplitRows({ payerId: 'vin', splits: exampleSplits }),
   [
-    { personId: 'ben', amount: 70, content: '' },
-    { personId: 'ken', amount: 140, content: '' },
+    { personId: 'ben', amount: 70, parts: [{ amount: 70, content: '' }] },
+    { personId: 'ken', amount: 140, parts: [{ amount: 140, content: '' }] },
   ],
   '付錢人 Vincent 自己那一筆省略',
 )
 assert.deepEqual(
   exportSplitRows({ payerId: 'ben', splits: exampleSplits }),
   [
-    { personId: 'vin', amount: 90, content: '' },
-    { personId: 'ken', amount: 140, content: '' },
+    { personId: 'vin', amount: 90, parts: [{ amount: 90, content: '' }] },
+    { personId: 'ken', amount: 140, parts: [{ amount: 140, content: '' }] },
   ],
 )
-assert.equal(splitExportNote('晚餐', 'Ben 的午餐'), '晚餐｜Ben 的午餐')
-assert.equal(splitExportNote('晚餐', ''), '晚餐')
-assert.equal(splitExportNote('', '只有內容'), '只有內容')
-assert.equal(splitExportNote('', ''), '')
+const mergedExample = exportSplitRows({
+  payerId: 'vin',
+  splits: [
+    { id: 'm1', beneficiaryIds: ['vin'], amount: 50, content: 'A物品' },
+    { id: 'm2', beneficiaryIds: ['ben'], amount: 20, content: 'B物品' },
+    { id: 'm3', beneficiaryIds: ['ken'], amount: 10, content: 'C物品' },
+    { id: 'm4', beneficiaryIds: ['vin', 'ben', 'ken'], amount: 20, content: 'D物品' },
+  ],
+})
+assert.deepEqual(
+  mergedExample.map((r) => ({ personId: r.personId, amount: r.amount, parts: r.parts })),
+  [
+    { personId: 'ben', amount: 26.67, parts: [{ amount: 20, content: 'B物品' }, { amount: 6.67, content: 'D物品' }] },
+    { personId: 'ken', amount: 16.67, parts: [{ amount: 10, content: 'C物品' }, { amount: 6.67, content: 'D物品' }] },
+  ],
+  '同一受益人合併成一列；Vincent（付款人）省略',
+)
+assert.equal(
+  splitExportNote('廢水', mergedExample[0].parts, 'ABC', 1, 2),
+  '廢水{20+6.67} {B物品+D物品}{ABC1/2}',
+)
+assert.equal(
+  splitExportNote('廢水', mergedExample[1].parts, 'ABC', 2, 2),
+  '廢水{10+6.67} {C物品+D物品}{ABC2/2}',
+)
+assert.equal(splitExportNote('晚餐', [{ amount: 90, content: '' }], 'ABC', 1, 1), '晚餐{90}{ABC1/1}', '沒有內容時省略 {內容}')
+assert.equal(splitExportNote('', [{ amount: 5, content: '' }]), '{5}', '沒有備注、沒有代碼')
+assert.equal(
+  splitExportNote('晚餐', [{ amount: 10, content: 'A' }, { amount: 5, content: 'A' }], 'ABC', 1, 1),
+  '晚餐{10+5} {A}{ABC1/1}',
+  '相同內容只列一次',
+)
+assert.match(randomShareCode(), /^[A-Z]{3}$/, '隨機碼是 3 位大寫字母')
+
+/* 未完成的分配草稿：保留每一列原始輸入（包含無效/空的列），完成時只留有效列 */
+const draftRows = normalizeSplitDraftRows([
+  { id: 'd1', beneficiaryIds: ['a', 'a', 'b'], amountText: '20+', content: ' 未完成 ' },
+  { id: 'd2', beneficiaryIds: [], amountText: '', content: '' },
+  'bad',
+])
+assert.equal(draftRows.length, 2)
+assert.deepEqual(draftRows[0].beneficiaryIds, ['a', 'b'])
+assert.equal(draftRows[0].amountText, '20+', '保留原始（還沒填好）的金額字串')
+assert.equal(draftRows[0].content, ' 未完成 ')
+assert.deepEqual(draftRows[1].beneficiaryIds, [])
+assert.deepEqual(normalizeSplitDraftRows(null), [])
+assert.deepEqual(
+  splitsFromDraftRows([
+    { id: 'd1', beneficiaryIds: ['a'], amountText: '10+5', content: 'A' },
+    { id: 'd2', beneficiaryIds: [], amountText: '20', content: 'B' },
+    { id: 'd3', beneficiaryIds: ['b'], amountText: 'oops', content: 'C' },
+  ]).map((s) => [s.id, s.amount, s.amountText, s.content]),
+  [['d1', 15, '10+5', 'A']],
+  '只留下有效列',
+)
 
 /* 正規化：沒有受益人或金額不是正數的列丟掉；運算式會補算 amount */
 const normSplit = normalizeSplit({ id: 'x1', beneficiaryIds: ['a', 'a', 'b'], amountText: '10*5', content: ' 午餐 ' })
