@@ -37,7 +37,7 @@ import {
   renameNoteCategory,
   seedNoteCategories,
 } from '../src/lib/notes.js'
-import { recordsToText } from '../src/lib/textExport.js'
+import { recordCells, recordsToText } from '../src/lib/textExport.js'
 import {
   beneficiaryText,
   missingPersonIds,
@@ -1226,6 +1226,30 @@ assert.equal(
   'Vincent\tBen,Ken,Vincent\t300\t晚餐\t2026-09-06 13:47',
 )
 
+/* 普通文字模式：有分配時受益人顯示「名字(金額)」、錢欄顯示分配總額 */
+const plainNoSplit = recordCells([{ ...splitRecord, splits: [] }], splitPeople)[0]
+assert.deepEqual(plainNoSplit.slice(0, 3), ['Vincent', 'Ben,Ken,Vincent', '300'])
+const plainWithSplit = recordCells(
+  [
+    {
+      payerId: 'p1',
+      beneficiaryIds: ['p3', 'p2', 'p1'],
+      amount: '600',
+      splits: [
+        { id: 's1', beneficiaryIds: ['p1'], amount: 300, amountText: '300' },
+        { id: 's2', beneficiaryIds: ['p2'], amount: 100, amountText: '100' },
+        { id: 's3', beneficiaryIds: ['p3'], amount: 200, amountText: '200' },
+      ],
+    },
+  ],
+  [
+    { id: 'p1', name: 'Vincent' },
+    { id: 'p2', name: 'Ben' },
+    { id: 'p3', name: 'Patrick' },
+  ],
+)[0]
+assert.deepEqual(plainWithSplit.slice(0, 3), ['Vincent', 'Ben(100),Patrick(200),Vincent(300)', '600'])
+
 /* ---------- 金額輸入只收數字、以及「多久以前」 ---------- */
 assert.equal(toAmountText('123'), '123')
 assert.equal(toAmountText('12a3'), '123', '字母要去掉')
@@ -1740,11 +1764,26 @@ const v3 = validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: 
 assert.equal(v3.matches, false)
 assert.equal(v3.diff, 100, '超出 100')
 
-/* 任何一列無效（金額錯／負數／0／沒選受益人）都不能儲存 */
+/* 任何一列無效（金額格式錯／沒選受益人）都不能儲存；負數與 0 都接受 */
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: 'abc' }], '300').allValid, false)
-assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '5-10' }], '300').allValid, false)
-assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '0' }], '300').allValid, false)
 assert.equal(validateSplitDraft([{ id: 'r1', beneficiaryIds: [], amountText: '300' }], '300').allValid, false)
+const negDraft = validateSplitDraft(
+  [
+    { id: 'r1', beneficiaryIds: ['vin'], amountText: '400' },
+    { id: 'r2', beneficiaryIds: ['ben'], amountText: '5-10' },
+    { id: 'r3', beneficiaryIds: ['ken'], amountText: '-95' },
+  ],
+  '300',
+)
+assert.equal(negDraft.allValid, true, '負數分配列也算有效')
+assert.equal(negDraft.total, 300)
+assert.equal(negDraft.matches, true, '400 + (-5) + (-95) = 300（付款金額）')
+assert.deepEqual(negDraft.perPerson, { vin: 400, ben: -5, ken: -95 })
+assert.equal(
+  validateSplitDraft([{ id: 'r1', beneficiaryIds: ['vin'], amountText: '0' }], '0').allValid,
+  true,
+  '0 也是有效金額',
+)
 /* 有列沒填好（例如金額打了但沒選受益人）時，誤差金額還是用畫面上打的金額來算 */
 const missingBen = validateSplitDraft(
   [
@@ -1848,13 +1887,14 @@ assert.deepEqual(
   '只留下有效列',
 )
 
-/* 正規化：沒有受益人或金額不是正數的列丟掉；運算式會補算 amount */
+/* 正規化：沒有受益人或金額不是有效數字的列丟掉；運算式會補算 amount，負數也保留 */
 const normSplit = normalizeSplit({ id: 'x1', beneficiaryIds: ['a', 'a', 'b'], amountText: '10*5', content: ' 午餐 ' })
 assert.deepEqual(normSplit.beneficiaryIds, ['a', 'b'])
 assert.equal(normSplit.amount, 50)
 assert.equal(normSplit.content, '午餐')
 assert.equal(normalizeSplit({ beneficiaryIds: [], amount: 100 }), null)
-assert.equal(normalizeSplit({ beneficiaryIds: ['a'], amount: 0 }), null)
+assert.equal(normalizeSplit({ beneficiaryIds: ['a'], amount: -25.5 }).amount, -25.5, '負數金額會保留')
+assert.equal(normalizeSplit({ beneficiaryIds: ['a'], amountText: '5-10' }).amount, -5)
 assert.equal(normalizeSplit({ beneficiaryIds: ['a'], amountText: 'bad' }), null)
 assert.deepEqual(normalizeSplits(null), [])
 assert.equal(normalizeSplits([normSplit, { ...normSplit }]).length, 2)

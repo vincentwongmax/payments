@@ -8,7 +8,14 @@
  * 備注帶上原始備注、份額加總、內容項目與 3 位隨機碼（標示同一筆記錄來源）。
  * 沒有分配的記錄照舊一列。
  */
-import { exportSplitRows, formatAmount, randomShareCode, splitExportNote } from './splits.js'
+import {
+  beneficiaryTotals,
+  exportSplitRows,
+  formatAmount,
+  randomShareCode,
+  splitExportNote,
+  splitTotal,
+} from './splits.js'
 
 export const TEXT_COLUMNS = ['付錢人', '受益人', '錢', '備注', '付款時間']
 
@@ -24,16 +31,34 @@ const sortNames = (names) =>
 /**
  * 每一筆記錄的 5 個欄位值（付錢人／受益人／錢／備注／付款時間）。
  * 「普通文字模式」的表格用這一份（一筆一列）；匯出文字另外走 recordsToText（有分配會拆成多列）。
+ * 有分配金額時，受益人欄顯示「名字(金額)」，例如 Ben(100),Patrick(200),Vincent(300)，
+ * 錢欄顯示分配總額。
  */
 export function recordCells(records, persons) {
   const byId = new Map((persons ?? []).map((p) => [p.id, p.name]))
   const nameOf = (id) => byId.get(id) ?? ''
 
   return (records ?? []).map((r) => {
-    const beneficiaries = sortNames((r?.beneficiaryIds ?? []).map(nameOf))
+    const ids = [...new Set(r?.beneficiaryIds ?? [])].filter(Boolean)
+    const sorted = ids
+      .map((id) => ({ id, name: nameOf(id) }))
+      .filter((p) => p.name)
+      .sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()))
+    const splits = Array.isArray(r?.splits) ? r.splits : []
+    if (splits.length) {
+      const totals = beneficiaryTotals(splits)
+      const beneficiaries = sorted.map((p) => `${p.name}(${formatAmount(totals[p.id] ?? 0)})`)
+      return [
+        cell(nameOf(r?.payerId)),
+        cell(beneficiaries.join(',')),
+        cell(formatAmount(splitTotal(splits))),
+        cell(r?.note),
+        cell(r?.paidAtText),
+      ]
+    }
     return [
       cell(nameOf(r?.payerId)),
-      cell(beneficiaries.join(',')),
+      cell(sorted.map((p) => p.name).join(',')),
       cell(r?.amount),
       cell(r?.note),
       cell(r?.paidAtText),

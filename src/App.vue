@@ -2531,10 +2531,11 @@ const selectedMarkId = ref('')
 const draggingMarkId = ref('')
 /* 顏色列現在要改的是「標記底色（mark）」還是「文字顏色（text）」 */
 const colorTarget = ref('mark')
-/* 標記金額模式：按 T+ 左邊的按鈕打開；點圖片上的人物標記就能輸入金額／備註，自動同步到分配金額 */
+/* 標記金額模式：按 T+ 左邊的按鈕打開；點圖片上的人物標記就能輸入金額／備註，自動同步到分配金額。
+   以每一個標記的 id 為鍵，同一個名字重複標記多次也能各有金額／備註、同步成多筆。 */
 const markBillMode = ref(false)
 const billEntries = ref({})
-const activeBillPersonId = ref('')
+const activeBillMarkId = ref('')
 
 /* 目前這張圖片真正的 marks 陣列（直接指向記錄裡的資料，改了就會存回本機） */
 const currentMarks = computed(() => {
@@ -2545,62 +2546,85 @@ const currentMarks = computed(() => {
   return (record.extraImages ?? []).find((img) => img.id === image.id)?.marks ?? []
 })
 
-/* 整筆記錄（所有圖片）上「有建立人物標記」的名字，同一個人只算一次，依標記出現順序。
-   金額分配是整筆記錄的事，所以不能在換圖片時把別張圖標記的人弄不見。 */
-const markBillPeople = computed(() => {
-  const seen = new Set()
-  const out = []
+/* 整筆記錄（所有圖片）上每一個人物標記都算一筆（同一個人可重複標記，不合併）。
+   重複名字時在下拉加上 #1／#2 方便分辨。 */
+const markBillMarks = computed(() => {
+  const marks = []
   for (const image of recordImages(viewing.value)) {
     for (const mark of image.marks ?? []) {
-      if (mark.kind !== PERSON_MARK || !mark.personId || seen.has(mark.personId)) continue
-      seen.add(mark.personId)
-      out.push({ id: mark.personId, name: markLabel(mark, persons.value) })
+      if (mark.kind !== PERSON_MARK || !mark.personId) continue
+      marks.push({ key: String(mark.id), personId: mark.personId, name: markLabel(mark, persons.value) })
     }
   }
-  return out
+  const counts = new Map()
+  const seen = new Map()
+  for (const m of marks) counts.set(m.personId, (counts.get(m.personId) ?? 0) + 1)
+  return marks.map((m) => {
+    const total = counts.get(m.personId) ?? 1
+    let label = m.name
+    if (total > 1) {
+      const at = (seen.get(m.personId) ?? 0) + 1
+      seen.set(m.personId, at)
+      label = `${m.name} #${at}`
+    }
+    return { ...m, label }
+  })
 })
 
-/* 現在正在輸入金額／備註的人物 */
+/* 現在正在輸入金額／備註的那一個標記 */
 const activeBillEntry = computed(() => {
-  const id = String(activeBillPersonId.value ?? '')
-  return id ? (billEntries.value[id] ?? null) : null
+  const key = String(activeBillMarkId.value ?? '')
+  return key ? (billEntries.value[key] ?? null) : null
 })
 
-/* 草稿裡原本就有的單人列（手動新增或之前從標記同步過去的）拿來當這一人的初始值 */
+/* 草稿裡原本就有的標記列：優先以 billMarkId 對應；舊資料沒有 billMarkId 時用 billPersonId 對應 */
 function adoptedBillRows(record) {
-  const map = new Map()
+  const byMark = new Map()
+  const byPerson = new Map()
   for (const row of normalizeSplitDraftRows(record?.splitDraft)) {
+    const markId = String(row.billMarkId ?? '').trim()
     const pid =
       String(row.billPersonId ?? '') ||
       (row.beneficiaryIds?.length === 1 ? row.beneficiaryIds[0] : '')
-    if (pid && !map.has(pid)) map.set(pid, row)
+    if (markId && !byMark.has(markId)) byMark.set(markId, row)
+    if (pid && !byPerson.has(pid)) byPerson.set(pid, row)
   }
-  return map
+  return { byMark, byPerson }
 }
 
-/* 把每一位有標記的人物寫成一列分配草稿（多少個名字就多少筆），保留非標記產生的列 */
+/* 每一個人物標記寫成一列分配草稿（同一名字重複標記就有幾筆），保留非標記產生的列 */
 function syncBillToSplit() {
   const record = viewing.value
   if (!record || record.locked) return
-  const people = markBillPeople.value
-  const ids = new Set(people.map((p) => p.id))
+  const marks = markBillMarks.value
+  const markKeys = new Set(marks.map((m) => m.key))
   const adopted = adoptedBillRows(record)
+  const legacyConsumed = new Set()
   const kept = []
   for (const row of normalizeSplitDraftRows(record.splitDraft)) {
-    const pid =
-      String(row.billPersonId ?? '') ||
-      (row.beneficiaryIds?.length === 1 ? row.beneficiaryIds[0] : '')
-    if (pid && ids.has(pid)) continue /* 由下面重新產生，避免重複 */
-    if (row.billPersonId) continue /* 標記被刪掉了 → 這一列也一起移除 */
+    const markId = String(row.billMarkId ?? '').trim()
+    const pid = String(row.billPersonId ?? '')
+    if (markId) continue /* 由下面重新產生；標記被刪掉的也一併移除 */
+    if (pid && !legacyConsumed.has(pid) && marks.some((m) => m.personId === pid)) {
+      legacyConsumed.add(pid) /* 舊草稿升級成以 mark.id 為鍵 */
+      continue
+    }
+    if (pid) continue /* 舊的標記列、標記已不存在 → 移除 */
     kept.push(row)
   }
-  const billRows = people.map((p) => {
-    const prev = adopted.get(p.id)
-    const entry = billEntries.value[p.id] ?? { amountText: '', content: '' }
+  const legacyUsed = new Set()
+  const billRows = marks.map((m) => {
+    let prev = adopted.byMark.get(m.key)
+    if (!prev && legacyConsumed.has(m.personId) && !legacyUsed.has(m.personId)) {
+      prev = adopted.byPerson.get(m.personId)
+      legacyUsed.add(m.personId)
+    }
+    const entry = billEntries.value[m.key] ?? { amountText: '', content: '' }
     return {
       id: prev?.id ?? uid(),
-      billPersonId: p.id,
-      beneficiaryIds: [p.id],
+      billMarkId: m.key,
+      billPersonId: m.personId,
+      beneficiaryIds: [m.personId],
       amountText: String(entry.amountText ?? ''),
       content: String(entry.content ?? ''),
     }
@@ -2716,25 +2740,26 @@ function toggleBillMode() {
   if (viewing.value?.locked) return
   if (markBillMode.value) {
     markBillMode.value = false
-    activeBillPersonId.value = ''
+    activeBillMarkId.value = ''
     return
   }
   markTextMode.value = false
   markPersonId.value = ''
   markBillMode.value = true
-  const adopted = adoptedBillRows(viewing.value)
+  const { byMark } = adoptedBillRows(viewing.value)
   const entries = {}
-  for (const p of markBillPeople.value) {
-    const row = adopted.get(p.id)
-    entries[p.id] = { amountText: row?.amountText ?? '', content: row?.content ?? '' }
+  for (const m of markBillMarks.value) {
+    const row = byMark.get(m.key)
+    entries[m.key] = { amountText: row?.amountText ?? '', content: row?.content ?? '' }
   }
   billEntries.value = entries
-  activeBillPersonId.value = markBillPeople.value[0]?.id ?? ''
+  activeBillMarkId.value = markBillMarks.value[0]?.key ?? ''
   syncBillToSplit()
 }
 
-function selectBillPerson(id) {
-  activeBillPersonId.value = String(id ?? '')
+function selectBillMark(key) {
+  activeBillMarkId.value = String(key ?? '')
+  selectedMarkId.value = String(key ?? '')
 }
 
 function onBillAmountInput(event) {
@@ -2751,19 +2776,19 @@ function onBillContentInput(event) {
   syncBillToSplit()
 }
 
-/* 標記增刪／人物改名時：保留原本輸入過的金額，人沒有了就跟著移除那一列 */
-watch(markBillPeople, (people) => {
+/* 標記增刪／人物改名時：保留原本輸入過的金額，標記沒有了就跟著移除那一列 */
+watch(markBillMarks, (marks) => {
   if (!markBillMode.value) return
-  const adopted = adoptedBillRows(viewing.value)
+  const { byMark } = adoptedBillRows(viewing.value)
   const entries = {}
-  for (const p of people) {
-    const old = billEntries.value[p.id]
-    const row = adopted.get(p.id)
-    entries[p.id] = old ?? { amountText: row?.amountText ?? '', content: row?.content ?? '' }
+  for (const m of marks) {
+    const old = billEntries.value[m.key]
+    const row = byMark.get(m.key)
+    entries[m.key] = old ?? { amountText: row?.amountText ?? '', content: row?.content ?? '' }
   }
   billEntries.value = entries
-  if (!people.some((p) => p.id === activeBillPersonId.value)) {
-    activeBillPersonId.value = people[0]?.id ?? ''
+  if (!marks.some((m) => m.key === activeBillMarkId.value)) {
+    activeBillMarkId.value = marks[0]?.key ?? ''
   }
   syncBillToSplit()
 })
@@ -2787,7 +2812,7 @@ function resetMarkUi(record = viewing.value) {
   markTextMode.value = false
   markBillMode.value = false
   billEntries.value = {}
-  activeBillPersonId.value = ''
+  activeBillMarkId.value = ''
   selectedMarkId.value = ''
   colorTarget.value = 'mark'
 }
@@ -3227,12 +3252,12 @@ function beginMarkDrag(state, event) {
   window.addEventListener('pointercancel', onMarkPointerEnd)
 }
 
-/* 點／鍵盤選到一個標記：順便把「標記金額」輸入列切到這個人 */
+/* 點／鍵盤選到一個標記：順便把「標記金額」輸入列切到這一個標記（同人多重複標記也不會混到一起） */
 function selectMark(mark) {
   if (!mark || !canEditMarks.value) return
   selectedMarkId.value = mark.id
   if (markBillMode.value && mark.kind === PERSON_MARK && mark.personId) {
-    activeBillPersonId.value = mark.personId
+    activeBillMarkId.value = String(mark.id)
   }
 }
 
@@ -6245,17 +6270,17 @@ onUnmounted(() => {
             </div>
           </div>
           <!-- 第四行（標記金額模式）：調色盤下方，點圖上的人物標記後輸入金額／備註；
-               每位有標記的人物自動產生一筆分配草稿，多少個名字就多少筆 -->
+               每一個人物標記自動產生一筆分配草稿，同名重複標記也算多筆 -->
           <div v-if="markBillMode" class="mark-row mark-row-bill">
             <select
               class="input mark-bill-person"
-              :value="activeBillPersonId"
-              aria-label="選擇要輸入金額的人物"
-              @change="selectBillPerson($event.target.value)"
+              :value="activeBillMarkId"
+              aria-label="選擇要輸入金額的人物標記"
+              @change="selectBillMark($event.target.value)"
             >
-              <option value="">{{ markBillPeople.length ? '點圖上標記' : '尚無人物標記' }}</option>
-              <option v-for="p in markBillPeople" :key="p.id" :value="p.id">
-                {{ p.name }}
+              <option value="">{{ markBillMarks.length ? '點圖上標記' : '尚無人物標記' }}</option>
+              <option v-for="m in markBillMarks" :key="m.key" :value="m.key">
+                {{ m.label }}
               </option>
             </select>
             <input
@@ -6280,8 +6305,8 @@ onUnmounted(() => {
               aria-label="標記備註"
               @input="onBillContentInput"
             />
-            <span class="mark-bill-count" :title="`已建立 ${markBillPeople.length} 筆分配草稿`">
-              {{ markBillPeople.length }} 筆
+            <span class="mark-bill-count" :title="`已建立 ${markBillMarks.length} 筆分配草稿`">
+              {{ markBillMarks.length }} 筆
             </span>
           </div>
         </div>
@@ -6427,7 +6452,7 @@ onUnmounted(() => {
               v-for="p in splitSummaryPeople"
               :key="p.id"
               class="split-pill"
-              :class="{ 'is-zero': !(splitValidation.perPerson[p.id] > 0) }"
+              :class="{ 'is-zero': splitValidation.perPerson[p.id] == null }"
             >
               <span class="split-pill-name">{{ p.name }}</span>
               <b>{{ formatAmount(splitValidation.perPerson[p.id] ?? 0) }}</b>
@@ -8975,17 +9000,16 @@ onUnmounted(() => {
     display: inline-flex;
   }
 
-  /* 手機／PWA 看圖：對話框固定佔滿可用高度（以一般看圖頁的尺寸為準），
-     打開／關閉標記模式時上下的位置與大小都完全一樣；圖片區自己吃掉剩下的高度 */
+  /* 手機／PWA 看圖：對話框固定大小（一般看圖與標記模式完全一致），
+     下方保留約 5mm（20px）外圍空間，不貼齊畫面底部；圖片區自己吃掉剩下的高度 */
   .viewer[open] {
     display: flex;
     flex-direction: column;
-    height: calc(100vh - 4px);
-    height: calc(100dvh - 4px);
-    max-height: calc(100vh - 4px);
-    max-height: calc(100dvh - 4px);
-    /* 下方貼齊畫面底部：下面那一整塊收窄約 5mm，圖片框也跟著變大 */
-    margin: 4px auto 0;
+    height: calc(100vh - 24px);
+    height: calc(100dvh - 24px);
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    margin: 4px auto 20px;
     overflow: hidden;
   }
 

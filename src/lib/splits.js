@@ -125,7 +125,7 @@ export function evalAmountExpression(text) {
   return { ok: true, value: round2(value), error: '' }
 }
 
-/** 把一列分配整理成乾淨的格式；沒有受益人、金額不是正數就丟掉（回傳 null） */
+/** 把一列分配整理成乾淨的格式；沒有受益人、金額不是有效數字就丟掉（回傳 null，負數也接受） */
 export function normalizeSplit(raw) {
   if (!raw || typeof raw !== 'object') return null
   const beneficiaryIds = [
@@ -143,10 +143,12 @@ export function normalizeSplit(raw) {
   let amount = Number(raw.amount)
   if (!Number.isFinite(amount)) {
     const ev = evalAmountExpression(amountText)
-    amount = ev.ok ? ev.value : 0
+    if (!ev.ok) return null
+    amount = ev.value
   }
-  amount = round2(Math.max(0, amount))
-  if (!(amount > 0)) return null
+  /* 金額允許負數（折扣／調整），不限制只能輸入正數 */
+  if (!Number.isFinite(amount)) return null
+  amount = round2(amount)
 
   return {
     id: String(raw.id || uid()),
@@ -194,14 +196,16 @@ export function normalizeSplitDraftRows(list) {
           .filter(Boolean),
       ),
     ]
-    /* billPersonId：這一列是由看圖標記的金額輸入自動產生，對應的人物 id。
-       保留這個欄位才能在新開看圖時把金額／備註讀回標記金額輸入列。 */
+    /* billMarkId／billPersonId：這一列是由看圖標記的金額輸入自動產生。
+       用 mark.id 區分同一人物的多次標記，保留這兩個欄位才能把金額／備註讀回輸入列。 */
+    const billMarkId = String(raw.billMarkId ?? '').trim()
     const billPersonId = String(raw.billPersonId ?? '').trim()
     out.push({
       id,
       beneficiaryIds,
       amountText: String(raw.amountText ?? '').slice(0, SPLIT_EXPR_MAX),
       content: String(raw.content ?? '').slice(0, SPLIT_CONTENT_MAX),
+      ...(billMarkId ? { billMarkId } : {}),
       ...(billPersonId ? { billPersonId } : {}),
     })
   }
@@ -213,6 +217,7 @@ export function splitsFromDraftRows(rows) {
   const out = []
   for (const row of rows ?? []) {
     const ev = evalAmountExpression(row?.amountText)
+    if (!ev.ok) continue
     const split = normalizeSplit({
       id: row?.id,
       beneficiaryIds: row?.beneficiaryIds,
@@ -229,7 +234,7 @@ export function splitsFromDraftRows(rows) {
 export function splitRowShares(split) {
   const ids = [...new Set(split?.beneficiaryIds ?? [])]
   const amount = round2(Number(split?.amount) || 0)
-  if (!ids.length || !(amount > 0)) return []
+  if (!ids.length || !Number.isFinite(amount)) return []
   const share = round2(amount / ids.length)
   return ids.map((personId) => ({ personId, amount: share }))
 }
@@ -271,7 +276,7 @@ export function validateSplitDraft(rows, amount) {
   const perCents = new Map()
   for (const row of rows ?? []) {
     const ev = evalAmountExpression(row?.amountText)
-    const hasAmount = ev.ok && ev.value > 0
+    const hasAmount = ev.ok
     const valid = hasAmount && (row?.beneficiaryIds?.length ?? 0) > 0
     if (!valid) allValid = false
     /* 合計／誤差金額：只要金額算得出來就先算進去（即使受益人名單還沒填好），
