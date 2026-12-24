@@ -1910,6 +1910,7 @@ const unlinkBackup = await toBackup(
       records: [
         {
           ...makeRecord({ id: 'r-unlink', hash: 'h-unlink', amount: '300' }),
+          allBeneficiariesSelected: true,
           unlinkedBillMarks: ['mark-1', 'mark-2', 'mark-1'],
         },
       ],
@@ -1924,6 +1925,10 @@ assert.deepEqual(
   '匯入後取消同步的標記 id 還在',
 )
 assert.deepEqual(legacy.records[0].unlinkedBillMarks, [], '舊備份沒有 unlinkedBillMarks → 空陣列')
+/* 按「全選」後分配頁保持空白的意圖也要跟著備份來回 */
+assert.equal(unlinkBackup.sheets[0].records[0].allBeneficiariesSelected, true)
+assert.equal((await fromBackup(unlinkBackup, decode)).records[0].allBeneficiariesSelected, true)
+assert.deepEqual(legacy.records[0].allBeneficiariesSelected, false)
 
 /* 正規化：沒有受益人或金額不是有效數字的列丟掉；運算式會補算 amount，負數也保留 */
 const normSplit = normalizeSplit({ id: 'x1', beneficiaryIds: ['a', 'a', 'b'], amountText: '10*5', content: ' 午餐 ' })

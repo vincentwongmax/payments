@@ -3,7 +3,7 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import RecordCard from './components/RecordCard.vue'
 import DecimenPanel from './components/DecimenPanel.vue'
 import { addAlias, blobToBase64, fromBackup, mergeRecords, normalizeName, remapRecords, resolvePersons, toBackup } from './lib/backup.js'
-import { clear, del, getAll, put, wipe } from './lib/db.js'
+import { del, getAll, put } from './lib/db.js'
 import { compressImage, extFromMime, fileToStored, heicToJpeg, isHeic, readImageTime, sniffImageType, storedToFile } from './lib/image.js'
 import { hashFile } from './lib/md5.js'
 import {
@@ -2677,6 +2677,31 @@ const selectedMark = computed(
   () => currentMarks.value.find((m) => m.id === selectedMarkId.value) ?? null,
 )
 
+/* 非標記模式點標籤時，左上角只讀資訊卡要顯示的名字／金額／內容 */
+const markInfo = computed(() => {
+  const mark = selectedMark.value
+  const record = viewing.value
+  if (!mark || !record || markPanelOpen.value) return null
+  const name = markLabel(mark, persons.value)
+  const isPerson = mark.kind === PERSON_MARK && !!mark.personId
+  const { byMark, byPerson } = adoptedBillRows(record)
+  const row = byMark.get(mark.id) ?? (isPerson ? byPerson.get(mark.personId) : null)
+  const entry = billEntries.value[mark.id]
+  const amountText = String(row?.amountText ?? entry?.amountText ?? '')
+  let amount = ''
+  if (amountText.trim()) {
+    const ev = evalAmountExpression(amountText)
+    amount = ev.ok ? formatAmount(ev.value) : amountText
+  }
+  return {
+    name,
+    isPerson,
+    amount,
+    content: String(row?.content ?? entry?.content ?? '').trim(),
+    color: mark.color || (isPerson ? markColorFor(mark.personId) : '#fff7cc'),
+  }
+})
+
 /* 只有「標記模式打開、而且這筆沒有鎖定」時才能移動／縮放／改色／刪除標記 */
 const canEditMarks = computed(() => markPanelOpen.value && !viewing.value?.locked)
 
@@ -3292,9 +3317,15 @@ function beginMarkDrag(state, event) {
   window.addEventListener('pointercancel', onMarkPointerEnd)
 }
 
-/* 點／鍵盤選到一個標記：順便把「標記金額」輸入列切到這一個標記（同人多重複標記也不會混到一起） */
+/* 點／鍵盤選到一個標記：
+   - 標記模式：順便把「標記金額」輸入列切到這一個標記（同人多重複標記也不會混到一起）
+   - 非標記模式：只是選取查看左上角資訊卡，不能移動／縮放／刪除 */
 function selectMark(mark) {
-  if (!mark || !canEditMarks.value) return
+  if (!mark) return
+  if (!canEditMarks.value) {
+    if (!markPanelOpen.value && !viewing.value?.locked) selectedMarkId.value = mark.id
+    return
+  }
   selectedMarkId.value = mark.id
   if (mark.kind === PERSON_MARK && mark.personId) {
     activeBillMarkId.value = String(mark.id)
@@ -3488,6 +3519,9 @@ function openSplitDialog(record) {
       ...(s.billMarkId ? { billMarkId: s.billMarkId, billPersonId: s.billPersonId ?? '' } : {}),
       open: false,
     }))
+  } else if (record.allBeneficiariesSelected) {
+    /* 使用者按了「全選」：分配頁保持空白，不自動建立名字／金額列 */
+    draft = []
   } else {
     draft = equalSplitRows(record.amount, record.beneficiaryIds ?? []).map((row) => ({ ...row, open: false }))
   }
@@ -3649,62 +3683,46 @@ async function refreshApp() {
   location.reload()
 }
 
-/* ---------- 重置：可以選擇要保留什麼 ---------- */
+/* ---------- 重置：只重置「目前分頁」，不影響其他分頁與全域設定 ---------- */
 async function resetAll() {
-  /*
-   * 重置時讓使用者勾選要保留什麼。
-   * 從連結帶進來的備注分類永遠保留（不用選），所以不列在選項裡。
-   */
+  const sheet = currentSheet.value
+  const sid = currentSheetId.value
   const keep = await askChecklist({
-    title: '確定要重置嗎？',
+    title: `重置「${sheet?.name ?? ''}」？`,
     confirmText: '重置',
-    options: [
-      { key: 'persons', label: '保留人物', checked: false },
-      { key: 'currency', label: '保留預設幣別', checked: false },
-      { key: 'notes', label: '保留備注分類', checked: false },
-    ],
-    note: '不勾的項目會被清掉；付款記錄與圖片一律刪除，無法復原。',
+    options: [{ key: 'persons', label: '保留人物', checked: false }],
+    note: `只會清空目前分頁「${sheet?.name ?? ''}」的付款記錄與圖片；其他分頁與全域設定（幣別、備注分類、顏色…）不受影響。不勾「保留人物」時，這個分頁的人物也會一併清掉，無法復原。`,
   })
   if (keep === null) return
+
+  /* 先把目前記憶體的狀態寫回本機，再只刪掉這個分頁的資料 */
+  await persist()
+  const [recs, ps] = await Promise.all([getAll('records'), getAll('persons')])
+  const mineRecs = recs.filter((r) => sheetOf(r, sid) === sid)
+  const minePersons = ps.filter((p) => sheetOf(p, sid) === sid)
+  for (const r of mineRecs) await del('records', r.id)
+  if (!keep.persons) for (const p of minePersons) await del('persons', p.id)
 
   records.value.forEach((r) => revoke(r.url))
   records.value = []
   if (!keep.persons) persons.value = []
-  if (!keep.currency) defaultCurrency.value = ''
-  /* 連結帶進來的一定留著，其他的看使用者有沒有勾 */
-  noteCategories.value = keepNoteCategories(noteCategories.value, keep.notes)
   actionNotice.value = ''
+  /* 清空追蹤集合：persist() 就不會把「其他分頁」的資料當成已刪除 */
   savedSigs.clear()
   savedRecordIds = new Set()
   savedPersonIds = new Set()
-  /* 分頁也一起重來：清空之後至少要留一個乾淨的分頁 */
-  const freshSheet = makeSheet(DEFAULT_SHEET_NAME, 1)
-  sheets.value = [freshSheet]
-  currentSheetId.value = freshSheet.id
   seqCounter = 0
-  manualCounter = 0
-  /* 重置連「套用過的分享連結」也清掉，重新整理才會再套用一次連結 */
-  appliedLinks = []
 
   try {
-    await wipe()
     storageError.value = ''
-    /* wipe() 會清掉 settings，保留下來的東西要補寫回去 */
     await persist()
   } catch (e) {
     storageError.value = `重置失敗：${e?.message ?? e}`
   }
 
-  const kept = []
-  if (persons.value.length) kept.push(`人物 ${persons.value.length} 位`)
-  if (defaultCurrency.value) kept.push(`預設幣別 ${defaultCurrency.value}`)
-  if (noteCategories.value.length) {
-    const fromLink = noteCategories.value.filter((c) => c.link).length
-    kept.push(
-      `備注分類 ${noteCategories.value.length} 個${fromLink ? `（其中 ${fromLink} 個來自連結）` : ''}`,
-    )
-  }
-  backupNotice.value = kept.length ? `已重置，保留：${kept.join('、')}` : '已重置，所有資料都清空了'
+  backupNotice.value = keep.persons
+    ? `已重置「${sheet?.name ?? ''}」，保留人物與其他分頁`
+    : `已重置「${sheet?.name ?? ''}」，其他分頁不受影響`
 }
 
 /* ---------- 匯出／匯入 ---------- */
@@ -4262,6 +4280,8 @@ function serializeRecord(r) {
     ...(r.unlinkedBillMarks?.length
       ? { unlinkedBillMarks: [...new Set(r.unlinkedBillMarks.map((id) => String(id)))] }
       : {}),
+    /* 按「全選」後開分配頁保持空白的意圖（要跟著記錄存檔） */
+    ...(r.allBeneficiariesSelected ? { allBeneficiariesSelected: true } : {}),
     payerId: r.payerId,
     beneficiaryIds: [...r.beneficiaryIds],
     /* 人物名字的快照：人物不見時才有辦法把他補回來（見 lib/persons.js） */
@@ -4531,6 +4551,7 @@ function applySheetData(recs, ps) {
         unlinkedBillMarks: Array.isArray(r.unlinkedBillMarks)
           ? [...new Set(r.unlinkedBillMarks.map((id) => String(id)))]
           : [],
+        allBeneficiariesSelected: !!r.allBeneficiariesSelected,
         ocrStatus: r.ocrStatus === 'running' ? 'pending' : r.ocrStatus,
       }
     })
@@ -6395,7 +6416,24 @@ onUnmounted(() => {
 
         <p v-if="viewerMsg" class="viewer-msg">{{ viewerMsg }}</p>
 
-        <div ref="stageEl" class="viewer-stage" @wheel.ctrl.prevent="zoomBy($event.deltaY < 0 ? 1.1 : 1 / 1.1)">
+        <div class="viewer-stage-wrap">
+          <!-- 非標記模式點標籤：左上角只讀資訊卡（名字／金額／內容，沒有輸入框） -->
+          <div v-if="markInfo" class="mark-info-card" role="status" aria-live="polite">
+            <div class="mark-info-head">
+              <span class="mark-info-dot" :style="{ background: markInfo.color }" />
+              <span class="mark-info-name">{{ markInfo.name }}</span>
+              <span class="mark-info-kind">{{ markInfo.isPerson ? '人物標記' : '文字標記' }}</span>
+            </div>
+            <div class="mark-info-line">
+              <span class="mark-info-label">金額</span>
+              <span class="mark-info-value">{{ markInfo.amount || '—' }}</span>
+            </div>
+            <div class="mark-info-line">
+              <span class="mark-info-label">內容</span>
+              <span class="mark-info-value">{{ markInfo.content || '—' }}</span>
+            </div>
+          </div>
+          <div ref="stageEl" class="viewer-stage" @wheel.ctrl.prevent="zoomBy($event.deltaY < 0 ? 1.1 : 1 / 1.1)">
           <div
             v-if="currentImage"
             ref="canvasEl"
@@ -6406,7 +6444,7 @@ onUnmounted(() => {
           >
             <img :src="currentImage.url" :alt="currentImage.fileName" draggable="false" />
             <!-- 標記圖層：位置用圖片相對座標（%），所以縮放時會跟著圖片上的同一個點；
-                 沒有打開標記模式時（is-idle）不能點、不能移動 -->
+                 沒有打開標記模式時（is-idle）仍可點標籤查看左上角資訊，但不能移動／縮放 -->
             <div class="mark-layer" :class="{ 'is-locked': viewing.locked, 'is-idle': !markPanelOpen }">
               <div
                 v-for="mark in currentMarks"
@@ -6429,12 +6467,12 @@ onUnmounted(() => {
                 :data-mark-color="mark.color ?? ''"
                 :data-mark-text-color="mark.textColor ?? ''"
                 role="button"
-                :tabindex="canEditMarks ? 0 : -1"
+                :tabindex="viewing.locked ? -1 : 0"
                 :aria-label="markAria(mark)"
                 :aria-pressed="mark.id === selectedMarkId"
-                :aria-disabled="!canEditMarks"
+                :aria-disabled="viewing.locked"
                 @pointerdown="startMarkDrag($event, mark)"
-                @click.stop
+                @click.stop="selectMark(mark)"
                 @keydown.enter.prevent="selectMark(mark)"
                 @keydown.space.prevent="selectMark(mark)"
                 @keydown.delete.prevent="removeMark(mark)"
@@ -6459,6 +6497,7 @@ onUnmounted(() => {
                 </span>
               </div>
             </div>
+          </div>
           </div>
         </div>
         <div class="viewer-foot">
@@ -8557,6 +8596,12 @@ onUnmounted(() => {
   max-height: 56vh;
 }
 
+.viewer-stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
 .viewer-stage {
   max-height: 68vh;
   overflow: auto;
@@ -8565,6 +8610,85 @@ onUnmounted(() => {
   overscroll-behavior: contain;
   /* 全頁都停用雙指縮放，只有看圖這一區例外（單指捲動要留著） */
   touch-action: pan-x pan-y pinch-zoom;
+}
+
+/* 非標記模式點標籤：左上角純文字資訊卡（玻璃感白卡、不被圖片蓋住、不吃點擊） */
+.mark-info-card {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  z-index: 6;
+  min-width: 150px;
+  max-width: min(260px, calc(100% - 20px));
+  padding: 10px 12px;
+  border: 1px solid rgba(47, 111, 78, 0.18);
+  border-left: 3px solid var(--accent);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.94);
+  box-shadow: 0 6px 20px -6px rgba(24, 38, 26, 0.28);
+  backdrop-filter: blur(8px);
+  color: var(--ink);
+  pointer-events: none;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.mark-info-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-bottom: 6px;
+  margin-bottom: 6px;
+  border-bottom: 1px solid rgba(24, 38, 26, 0.08);
+}
+
+.mark-info-dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px rgba(255, 255, 255, 0.9);
+}
+
+.mark-info-name {
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mark-info-kind {
+  flex: none;
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent-dark);
+  font-size: 10.5px;
+  font-weight: 650;
+}
+
+.mark-info-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-top: 3px;
+}
+
+.mark-info-label {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.mark-info-value {
+  overflow: hidden;
+  font-weight: 650;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
 }
 
 /* 圖片＋標記圖層：寬度跟著縮放（zoom）走，標記用 % 定位就會黏在圖片同一個點 */
@@ -8595,15 +8719,19 @@ onUnmounted(() => {
   pointer-events: none;
 }
 
-/* 鎖定或沒有打開標記模式（is-idle）時，標記只能看：不能點、不能拖、不能縮放 */
+/* 鎖定時標記完全只能看；非標記模式（is-idle）可點標籤查看左上角資訊，但不能拖／縮放 */
 .mark-layer.is-locked .mark,
-.mark-layer.is-idle .mark {
+.mark-layer.is-locked .mark * {
   pointer-events: none;
   cursor: default;
 }
 
-.mark-layer.is-idle .mark *,
-.mark-layer.is-locked .mark * {
+.mark-layer.is-idle:not(.is-locked) .mark {
+  pointer-events: auto;
+  cursor: pointer;
+}
+
+.mark-layer.is-idle .mark * {
   pointer-events: none;
 }
 

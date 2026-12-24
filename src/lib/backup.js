@@ -92,6 +92,8 @@ export async function toBackupSheet(sheet, encodeImage = blobToBase64) {
           splitDraft: cloneSplitDraft(r.splitDraft),
           /* 在分配頁被移除、已取消與標記同步的 mark.id */
           unlinkedBillMarks: cloneUnlinkedBillMarks(r.unlinkedBillMarks),
+          /* 按「全選」後開分配頁保持空白 */
+          allBeneficiariesSelected: !!r.allBeneficiariesSelected,
           image: typeof encoded === 'string' ? encoded : (encoded?.base64 ?? ''),
           images: extras,
         }
@@ -237,6 +239,7 @@ export async function fromBackup(payload, decodeImage = base64ToBlob) {
         splits: cloneSplits(raw.splits),
         splitDraft: cloneSplitDraft(raw.splitDraft),
         unlinkedBillMarks: cloneUnlinkedBillMarks(raw.unlinkedBillMarks),
+        allBeneficiariesSelected: !!raw.allBeneficiariesSelected,
       })
     }
   }

@@ -308,7 +308,10 @@ const allSelected = computed(
 )
 
 function toggleAllBeneficiaries() {
-  r.value.beneficiaryIds = allSelected.value ? [] : props.persons.map((p) => p.id)
+  const selectingAll = !allSelected.value
+  r.value.beneficiaryIds = selectingAll ? props.persons.map((p) => p.id) : []
+  /* 使用者按「全選」時，接著開分配頁不要自動平均預填，保持空白讓他自己新增 */
+  r.value.allBeneficiariesSelected = selectingAll
   if (r.value.splits?.length) r.value.splits = pruneSplits(r.value.splits, r.value.beneficiaryIds)
   pruneDraftBeneficiaries(r.value.beneficiaryIds)
 }
@@ -329,6 +332,7 @@ function dismissAmountChooser() {
 
 function toggleBeneficiary(id) {
   const list = r.value.beneficiaryIds
+  r.value.allBeneficiariesSelected = false
   const at = list.indexOf(id)
   if (at < 0) list.push(id)
   else {
@@ -668,22 +672,18 @@ function toggleBeneficiary(id) {
               {{ formatAmount(amountFor(p.id)) }}
             </span>
           </button>
-          <!-- 受益人的最後（最後一位的右手邊）：更多 → 打開金額分配頁面 -->
+          <!-- 受益人的最後（最後一位的右手邊）：＋ 圖示 → 打開金額分配頁面；不論是否全選都顯示 -->
           <button
-            v-if="r.beneficiaryIds.length"
             type="button"
             class="chip chip-more"
             :class="{ 'has-mismatch': splitMismatch }"
-            :title="splitMismatch ? '分配金額和付款金額對不上，點這裡調整' : '分配金額：精細調整每位受益人的金額'"
+            :title="splitMismatch ? '分配金額和付款金額對不上，點這裡調整' : '新增／調整分配金額'"
             aria-label="分配金額"
             @click.stop="emit('edit-splits', r)"
           >
-            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor" aria-hidden="true">
-              <circle cx="5" cy="12" r="1.8" />
-              <circle cx="12" cy="12" r="1.8" />
-              <circle cx="19" cy="12" r="1.8" />
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 5v14M5 12h14" />
             </svg>
-            <span>更多</span>
           </button>
         </div>
         <p v-else class="hint">還沒有可選的人物。</p>
@@ -1354,14 +1354,22 @@ function toggleBeneficiary(id) {
   flex: none;
 }
 
-/* 受益人的「更多」：打開金額分配頁面；分配總和對不上時變橘色提醒 */
+/* 受益人的「＋」：打開金額分配頁面；分配總和對不上時變橘色提醒 */
 .chip-more {
+  flex: none;
+  min-width: 34px;
+  padding: 5px 8px;
+  justify-content: center;
   border-style: dashed;
   border-color: var(--accent);
   background: var(--surface);
   color: var(--accent);
   font-weight: 650;
-  gap: 3px;
+}
+
+.chip-more svg {
+  flex: none;
+  display: block;
 }
 
 .chip-more:hover {
