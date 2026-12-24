@@ -8598,11 +8598,16 @@ onUnmounted(() => {
 
 .viewer-stage-wrap {
   position: relative;
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
+  overflow: hidden;
 }
 
 .viewer-stage {
+  flex: 1 1 auto;
+  min-height: 0;
   max-height: 68vh;
   overflow: auto;
   border-radius: var(--radius-sm);
