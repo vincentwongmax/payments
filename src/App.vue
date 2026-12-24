@@ -2531,9 +2531,8 @@ const selectedMarkId = ref('')
 const draggingMarkId = ref('')
 /* 顏色列現在要改的是「標記底色（mark）」還是「文字顏色（text）」 */
 const colorTarget = ref('mark')
-/* 標記金額模式：按 T+ 左邊的按鈕打開；點圖片上的人物標記就能輸入金額／備註，自動同步到分配金額。
-   以每一個標記的 id 為鍵，同一個名字重複標記多次也能各有金額／備註、同步成多筆。 */
-const markBillMode = ref(false)
+/* 標記金額輸入：標記模式下永遠顯示在調色盤下方；點人物標記即可輸入金額／備註，
+   與分配金額頁雙向同步。以每一個標記的 id 為鍵，同一個名字重複標記也能各有金額／備註。 */
 const billEntries = ref({})
 const activeBillMarkId = ref('')
 
@@ -2577,11 +2576,20 @@ const activeBillEntry = computed(() => {
   return key ? (billEntries.value[key] ?? null) : null
 })
 
-/* 草稿裡原本就有的標記列：優先以 billMarkId 對應；舊資料沒有 billMarkId 時用 billPersonId 對應 */
+/* 這筆記錄已取消同步的標記 id（在分配頁刪掉該列時記錄下來） */
+function unlinkedBillSet(record) {
+  return new Set(Array.isArray(record?.unlinkedBillMarks) ? record.unlinkedBillMarks : [])
+}
+
+/* 草稿或已完成分配裡原本就有的標記列：優先以 billMarkId 對應；舊資料沒有 billMarkId 時用 billPersonId 對應 */
 function adoptedBillRows(record) {
   const byMark = new Map()
   const byPerson = new Map()
-  for (const row of normalizeSplitDraftRows(record?.splitDraft)) {
+  const rows = [
+    ...normalizeSplitDraftRows(record?.splitDraft),
+    ...normalizeSplitDraftRows(record?.splits),
+  ]
+  for (const row of rows) {
     const markId = String(row.billMarkId ?? '').trim()
     const pid =
       String(row.billPersonId ?? '') ||
@@ -2592,12 +2600,13 @@ function adoptedBillRows(record) {
   return { byMark, byPerson }
 }
 
-/* 每一個人物標記寫成一列分配草稿（同一名字重複標記就有幾筆），保留非標記產生的列 */
+/* 每一個人物標記寫成一列分配草稿（同一名字重複標記就有幾筆），保留非標記產生的列；
+   已取消同步的標記（在分配頁被刪除）不再建立列 */
 function syncBillToSplit() {
   const record = viewing.value
   if (!record || record.locked) return
-  const marks = markBillMarks.value
-  const markKeys = new Set(marks.map((m) => m.key))
+  const unlinked = unlinkedBillSet(record)
+  const marks = markBillMarks.value.filter((m) => !unlinked.has(m.key))
   const adopted = adoptedBillRows(record)
   const legacyConsumed = new Set()
   const kept = []
@@ -2629,7 +2638,32 @@ function syncBillToSplit() {
       content: String(entry.content ?? ''),
     }
   })
-  record.splitDraft = [...billRows, ...kept]
+  const next = [...billRows, ...kept]
+  if (splitRecord.value === record && splitDraft.value.length) {
+    /* 分配頁正開著：同步由標記建立的列，其餘正在編輯的列與順序都保留 */
+    const live = splitDraft.value
+    const validMarkIds = new Set(marks.map((m) => m.key))
+    for (let i = live.length - 1; i >= 0; i--) {
+      const id = String(live[i].billMarkId ?? '').trim()
+      if (id && !validMarkIds.has(id)) live.splice(i, 1)
+    }
+    const liveById = new Map(live.map((r) => [r.id, r]))
+    const nextById = new Map(next.map((r) => [r.id, r]))
+    for (const row of live) {
+      if (!row.billMarkId) continue
+      const source = nextById.get(row.id)
+      if (!source) continue
+      if (row.amountText !== source.amountText) row.amountText = source.amountText
+      if (row.content !== source.content) row.content = source.content
+    }
+    for (const row of next) {
+      if (!row.billMarkId || liveById.has(row.id)) continue
+      live.push(row)
+    }
+    record.splitDraft = normalizeSplitDraftRows(live)
+  } else {
+    record.splitDraft = next
+  }
 }
 
 const markPerson = computed(() => persons.value.find((p) => p.id === markPersonId.value) ?? null)
@@ -2734,18 +2768,8 @@ function onAddTextClick() {
   addTextMark()
 }
 
-/* ---------- 標記金額輸入：把圖上的人物標記轉成分配金額 ---------- */
-/* T+ 左邊那顆按鈕：開／關「點標記輸入金額」模式 */
-function toggleBillMode() {
-  if (viewing.value?.locked) return
-  if (markBillMode.value) {
-    markBillMode.value = false
-    activeBillMarkId.value = ''
-    return
-  }
-  markTextMode.value = false
-  markPersonId.value = ''
-  markBillMode.value = true
+/* ---------- 標記金額輸入：標記模式下永遠顯示，與分配金額頁雙向同步 ---------- */
+function initBillEntries() {
   const { byMark } = adoptedBillRows(viewing.value)
   const entries = {}
   for (const m of markBillMarks.value) {
@@ -2753,8 +2777,9 @@ function toggleBillMode() {
     entries[m.key] = { amountText: row?.amountText ?? '', content: row?.content ?? '' }
   }
   billEntries.value = entries
-  activeBillMarkId.value = markBillMarks.value[0]?.key ?? ''
-  syncBillToSplit()
+  if (!markBillMarks.value.some((m) => m.key === activeBillMarkId.value)) {
+    activeBillMarkId.value = markBillMarks.value[0]?.key ?? ''
+  }
 }
 
 function selectBillMark(key) {
@@ -2762,10 +2787,18 @@ function selectBillMark(key) {
   selectedMarkId.value = String(key ?? '')
 }
 
+/* 若這個標記之前在分配頁被移除而取消同步，使用者重新輸入時恢復同步 */
+function relinkBillMark(markId) {
+  const record = viewing.value
+  if (!record?.unlinkedBillMarks?.includes(markId)) return
+  record.unlinkedBillMarks = record.unlinkedBillMarks.filter((id) => id !== markId)
+}
+
 function onBillAmountInput(event) {
   const entry = activeBillEntry.value
   if (!entry) return
   entry.amountText = event.target.value
+  if (event.target.value.trim()) relinkBillMark(activeBillMarkId.value)
   syncBillToSplit()
 }
 
@@ -2773,12 +2806,12 @@ function onBillContentInput(event) {
   const entry = activeBillEntry.value
   if (!entry) return
   entry.content = event.target.value
+  if (event.target.value.trim()) relinkBillMark(activeBillMarkId.value)
   syncBillToSplit()
 }
 
 /* 標記增刪／人物改名時：保留原本輸入過的金額，標記沒有了就跟著移除那一列 */
 watch(markBillMarks, (marks) => {
-  if (!markBillMode.value) return
   const { byMark } = adoptedBillRows(viewing.value)
   const entries = {}
   for (const m of marks) {
@@ -2790,7 +2823,15 @@ watch(markBillMarks, (marks) => {
   if (!marks.some((m) => m.key === activeBillMarkId.value)) {
     activeBillMarkId.value = marks[0]?.key ?? ''
   }
-  syncBillToSplit()
+  if (markPanelOpen.value && !viewing.value?.locked) syncBillToSplit()
+})
+
+/* 打開標記模式：從已存的分配／草稿載入金額並建立同步列 */
+watch(markPanelOpen, (open) => {
+  if (open && !viewing.value?.locked) {
+    initBillEntries()
+    syncBillToSplit()
+  }
 })
 
 /** 舊資料沒有 marks 欄位：打開看圖時補上空陣列（Vue 3 會追蹤新屬性） */
@@ -2810,7 +2851,6 @@ function resetMarkUi(record = viewing.value) {
   markPersonId.value = ''
   markText.value = ''
   markTextMode.value = false
-  markBillMode.value = false
   billEntries.value = {}
   activeBillMarkId.value = ''
   selectedMarkId.value = ''
@@ -3256,7 +3296,7 @@ function beginMarkDrag(state, event) {
 function selectMark(mark) {
   if (!mark || !canEditMarks.value) return
   selectedMarkId.value = mark.id
-  if (markBillMode.value && mark.kind === PERSON_MARK && mark.personId) {
+  if (mark.kind === PERSON_MARK && mark.personId) {
     activeBillMarkId.value = String(mark.id)
   }
 }
@@ -3367,6 +3407,32 @@ function splitRowOptions(row) {
 
 /* 即時檢查：每列的運算結果、合計、每位受益人的金額、差額、可不可以儲存 */
 const splitValidation = computed(() => validateSplitDraft(splitDraft.value, splitRecord.value?.amount))
+
+/* 空白金額欄的灰色 placeholder：即時顯示「尚差」的金額（任一列沒填都適用） */
+const splitEmptyPlaceholder = computed(() => {
+  const v = splitValidation.value
+  const diff = v.target - v.total
+  return diff > 0.005 ? formatAmount(diff) : '0.00'
+})
+
+/* 分配頁正在編輯的內容回寫到標記金額輸入（雙向同步） */
+watch(
+  splitDraft,
+  (rows) => {
+    const record = splitRecord.value
+    if (!record || viewing.value !== record) return
+    const { byMark } = adoptedBillRows({ splitDraft: rows })
+    const unlinked = unlinkedBillSet(record)
+    for (const [markId, row] of byMark) {
+      if (unlinked.has(markId)) continue
+      const prev = billEntries.value[markId] ?? { amountText: '', content: '' }
+      if (prev.amountText !== row.amountText || prev.content !== row.content) {
+        billEntries.value[markId] = { amountText: row.amountText, content: row.content }
+      }
+    }
+  },
+  { deep: true },
+)
 const splitRowInfo = computed(() => {
   const map = new Map()
   for (const row of splitValidation.value.rows) map.set(row.id, row)
@@ -3419,6 +3485,7 @@ function openSplitDialog(record) {
       beneficiaryIds: [...s.beneficiaryIds],
       amountText: s.amountText,
       content: s.content,
+      ...(s.billMarkId ? { billMarkId: s.billMarkId, billPersonId: s.billPersonId ?? '' } : {}),
       open: false,
     }))
   } else {
@@ -3513,9 +3580,31 @@ function addSplitRow() {
   })
 }
 
+/* 在分配頁刪掉由標記建立的列：取消該標記的同步，並清空對應標籤的金額與備註 */
+function unlinkBillMark(markId) {
+  const record = splitRecord.value || viewing.value
+  if (record) {
+    const list = unlinkedBillSet(record)
+    list.add(markId)
+    record.unlinkedBillMarks = [...list]
+    if (record.splitDraft?.length) {
+      record.splitDraft = record.splitDraft.filter((r) => String(r.billMarkId ?? '') !== markId)
+    }
+    if (record.splits?.length) {
+      record.splits = record.splits.filter((s) => String(s.billMarkId ?? '') !== markId)
+    }
+  }
+  if (billEntries.value[markId]) {
+    billEntries.value[markId] = { amountText: '', content: '' }
+  }
+}
+
 function removeSplitRow(row) {
   const at = splitDraft.value.findIndex((r) => r.id === row.id)
-  if (at >= 0) splitDraft.value.splice(at, 1)
+  if (at < 0) return
+  splitDraft.value.splice(at, 1)
+  const markId = String(row.billMarkId ?? '').trim()
+  if (markId) unlinkBillMark(markId)
 }
 
 /* 完成：總和一定要等於付款金額、每列都要有受益人與有效金額，才寫回記錄 */
@@ -4169,6 +4258,10 @@ function serializeRecord(r) {
       ...s,
       beneficiaryIds: [...s.beneficiaryIds],
     })),
+    /* 分配頁移除關聯列後，已取消同步的標記 id（要跟著記錄存檔） */
+    ...(r.unlinkedBillMarks?.length
+      ? { unlinkedBillMarks: [...new Set(r.unlinkedBillMarks.map((id) => String(id)))] }
+      : {}),
     payerId: r.payerId,
     beneficiaryIds: [...r.beneficiaryIds],
     /* 人物名字的快照：人物不見時才有辦法把他補回來（見 lib/persons.js） */
@@ -4435,6 +4528,9 @@ function applySheetData(recs, ps) {
         marks: normalizeMarks(r.marks),
         splits: normalizeSplits(r.splits),
         splitDraft: normalizeSplitDraftRows(r.splitDraft),
+        unlinkedBillMarks: Array.isArray(r.unlinkedBillMarks)
+          ? [...new Set(r.unlinkedBillMarks.map((id) => String(id)))]
+          : [],
         ocrStatus: r.ocrStatus === 'running' ? 'pending' : r.ocrStatus,
       }
     })
@@ -6065,9 +6161,10 @@ onUnmounted(() => {
         </div>
 
         <!-- 標記面板：按了「標記」按鈕才出現
-             第一行：人物（列出勾選，不用下拉）＋文字（壓縮輸入框）＋加入文字
+             第一行：人物名字＋T+ 加入文字
              第二行：所選標記的工具列（透明化 1–100、放大、縮小、移除）
-             第三行：顏色（標記底色／文字顏色，7 色＋自訂色） -->
+             第三行：顏色（標記底色／文字顏色，7 色＋自訂色）
+             第四行：標記金額／備註（永遠顯示，與分配金額頁雙向同步） -->
         <div v-if="markPanelOpen && !viewing.locked" class="mark-panel">
           <div class="mark-row mark-row-main" :class="{ 'is-text-mode': markTextMode }">
             <!-- 平常：人物名字選取（只有名字，沒有勾選框）＋ T+ 圖示 -->
@@ -6086,21 +6183,6 @@ onUnmounted(() => {
               </button>
               <span v-if="!persons.length" class="mark-people-empty">尚無人物</span>
             </div>
-            <!-- T+ 左邊：標記金額模式（點圖上已有的人物標記輸入金額／備註） -->
-            <button
-              type="button"
-              class="btn btn-icon mark-bill-toggle"
-              :class="{ on: markBillMode }"
-              :aria-pressed="markBillMode"
-              aria-label="標記金額"
-              title="點圖上的人物標記，輸入金額與備註，自動同步到分配金額"
-              @click="toggleBillMode"
-            >
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M6 3h12v18l-3-2-3 2-3-2-3 2z" />
-                <path d="M9 8h6M9 12h6M9 16h3" />
-              </svg>
-            </button>
             <!-- 按了 T+ 才出現：輸入框放大到整行、人物名字收起來 -->
             <input
               v-show="markTextMode"
@@ -6269,9 +6351,9 @@ onUnmounted(() => {
               </label>
             </div>
           </div>
-          <!-- 第四行（標記金額模式）：調色盤下方，點圖上的人物標記後輸入金額／備註；
-               每一個人物標記自動產生一筆分配草稿，同名重複標記也算多筆 -->
-          <div v-if="markBillMode" class="mark-row mark-row-bill">
+          <!-- 第四行：標記模式下永遠顯示，點圖上的人物標記後輸入金額／備註；
+               與分配金額頁雙向同步，同名重複標記也算多筆 -->
+          <div class="mark-row mark-row-bill">
             <select
               class="input mark-bill-person"
               :value="activeBillMarkId"
@@ -6573,7 +6655,7 @@ onUnmounted(() => {
                   autocorrect="off"
                   spellcheck="false"
                   :maxlength="SPLIT_EXPR_MAX"
-                  placeholder="0.00"
+                  :placeholder="splitEmptyPlaceholder"
                   aria-label="金額（可用 + - * / 括號）"
                   title="金額：可以直接打數字，也可以用 + - * / 與括號計算"
                 />
@@ -8068,39 +8150,6 @@ onUnmounted(() => {
   color: #fff;
 }
 
-/* T+ 左手邊的「標記金額」：一般白底，打開後深綠底白圖示（和 T+ 同一套，避免按完變白） */
-.mark-bill-toggle {
-  flex: none;
-  min-height: 36px;
-  padding: 0 9px;
-  gap: 5px;
-  border-color: #d5dbcf;
-  background: #fff;
-  color: var(--accent-dark);
-}
-
-.mark-bill-toggle:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-dark);
-}
-
-.mark-bill-toggle.on,
-.mark-panel .mark-bill-toggle.on,
-.mark-panel .mark-bill-toggle.on:hover:not(:disabled),
-.mark-panel .mark-bill-toggle.on:active:not(:disabled),
-.mark-panel .mark-bill-toggle.on:focus-visible:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--accent);
-  color: #fff;
-  box-shadow: 0 3px 8px -2px rgba(47, 111, 78, 0.45);
-}
-
-.mark-bill-toggle svg {
-  display: block;
-  color: currentColor;
-}
-
 .mark-panel .btn {
   min-height: 36px;
 }
@@ -8433,8 +8482,7 @@ onUnmounted(() => {
     min-height: 38px;
   }
 
-  .mark-text-add,
-  .mark-bill-toggle {
+  .mark-text-add {
     padding: 0 7px;
   }
 
@@ -9374,6 +9422,13 @@ onUnmounted(() => {
   padding: 6px 32px 6px 9px;
   font-size: 14px;
   font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+/* 空白金額欄的灰色 placeholder：即時提示尚差多少（例如 300） */
+.split-amount-input::placeholder {
+  color: #98a29d;
+  opacity: 1;
   font-weight: 600;
 }
 

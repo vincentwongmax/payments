@@ -8,6 +8,8 @@ const cloneSplits = (splits) =>
   normalizeSplits(splits).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] }))
 const cloneSplitDraft = (rows) =>
   normalizeSplitDraftRows(rows).map((s) => ({ ...s, beneficiaryIds: [...s.beneficiaryIds] }))
+const cloneUnlinkedBillMarks = (ids) =>
+  [...new Set((Array.isArray(ids) ? ids : []).map((v) => String(v ?? '').trim()).filter(Boolean))]
 
 const APP_ID = 'payment-records'
 /* v2：備份檔裡改成 sheets: [{ name, persons, records }]（一個檔案可以裝多個分頁）
@@ -88,6 +90,8 @@ export async function toBackupSheet(sheet, encodeImage = blobToBase64) {
           splits: cloneSplits(r.splits),
           /* 未完成的分配草稿（關掉分配頁面時保留） */
           splitDraft: cloneSplitDraft(r.splitDraft),
+          /* 在分配頁被移除、已取消與標記同步的 mark.id */
+          unlinkedBillMarks: cloneUnlinkedBillMarks(r.unlinkedBillMarks),
           image: typeof encoded === 'string' ? encoded : (encoded?.base64 ?? ''),
           images: extras,
         }
@@ -232,6 +236,7 @@ export async function fromBackup(payload, decodeImage = base64ToBlob) {
         marks: cloneMarks(raw.marks),
         splits: cloneSplits(raw.splits),
         splitDraft: cloneSplitDraft(raw.splitDraft),
+        unlinkedBillMarks: cloneUnlinkedBillMarks(raw.unlinkedBillMarks),
       })
     }
   }

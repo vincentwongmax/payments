@@ -150,6 +150,8 @@ export function normalizeSplit(raw) {
   if (!Number.isFinite(amount)) return null
   amount = round2(amount)
 
+  const billMarkId = String(raw.billMarkId ?? '').trim()
+  const billPersonId = String(raw.billPersonId ?? '').trim()
   return {
     id: String(raw.id || uid()),
     beneficiaryIds,
@@ -158,6 +160,8 @@ export function normalizeSplit(raw) {
     content: String(raw.content ?? '')
       .trim()
       .slice(0, SPLIT_CONTENT_MAX),
+    ...(billMarkId ? { billMarkId } : {}),
+    ...(billPersonId ? { billPersonId } : {}),
   }
 }
 
@@ -224,6 +228,8 @@ export function splitsFromDraftRows(rows) {
       amountText: String(row?.amountText ?? '').trim(),
       amount: ev.ok ? ev.value : 0,
       content: row?.content,
+      billMarkId: row?.billMarkId,
+      billPersonId: row?.billPersonId,
     })
     if (split) out.push(split)
   }

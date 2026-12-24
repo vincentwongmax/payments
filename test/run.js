@@ -1886,6 +1886,44 @@ assert.deepEqual(
   [['d1', 15, '10+5', 'A']],
   '只留下有效列',
 )
+/* 由標記建立的分配列：完成／存檔後仍保留 billMarkId／billPersonId，才能雙向同步回標籤 */
+const syncedSplit = splitsFromDraftRows([
+  {
+    id: 'd-bill',
+    beneficiaryIds: ['p2'],
+    amountText: '100',
+    content: '晚餐',
+    billMarkId: 'mark-1',
+    billPersonId: 'p2',
+  },
+])[0]
+assert.equal(syncedSplit.billMarkId, 'mark-1', '完成分配保留 billMarkId')
+assert.equal(syncedSplit.billPersonId, 'p2', '完成分配保留 billPersonId')
+assert.equal(normalizeSplit(syncedSplit).billMarkId, 'mark-1', '正規化也不丟掉同步鍵')
+/* 備份／匯入：取消同步的標記 id 也要跟著保存 */
+const unlinkBackup = await toBackup(
+  [
+    {
+      name: '取消同步',
+      defaultCurrency: '',
+      persons: personList,
+      records: [
+        {
+          ...makeRecord({ id: 'r-unlink', hash: 'h-unlink', amount: '300' }),
+          unlinkedBillMarks: ['mark-1', 'mark-2', 'mark-1'],
+        },
+      ],
+    },
+  ],
+  encode,
+)
+assert.deepEqual(unlinkBackup.sheets[0].records[0].unlinkedBillMarks, ['mark-1', 'mark-2'])
+assert.deepEqual(
+  (await fromBackup(unlinkBackup, decode)).records[0].unlinkedBillMarks,
+  ['mark-1', 'mark-2'],
+  '匯入後取消同步的標記 id 還在',
+)
+assert.deepEqual(legacy.records[0].unlinkedBillMarks, [], '舊備份沒有 unlinkedBillMarks → 空陣列')
 
 /* 正規化：沒有受益人或金額不是有效數字的列丟掉；運算式會補算 amount，負數也保留 */
 const normSplit = normalizeSplit({ id: 'x1', beneficiaryIds: ['a', 'a', 'b'], amountText: '10*5', content: ' 午餐 ' })
