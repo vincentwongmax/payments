@@ -2,8 +2,8 @@
 /*
  * 美麗卡片模式（設定 → 顯示模式 → 美麗卡片模式）
  * 清爽單層設計：卡片內沒有框中框／底色小格，左側圖片垂直置中，右側文字資訊；
- * 付款人與受益人分兩行、各有含文字的 ICON 徽章標題，標題與名字永遠分行，
- * 名字為純文字（不另加 ICON 外框）；金額放下方、右上角只留小型編輯 ICON；
+ * 付款人與受益人左右各半（中間一條低調分割線），各有含文字的 ICON 徽章標題，
+ * 標題與名字永遠分行，名字為純文字（不另加 ICON 外框）；金額放下方、右上角只留小型編輯 ICON；
  * 受益人只顯示已選的，使用者修改過這筆後就不再顯示辨識狀態文字。
  * 按「編輯」只讓該筆切回原本的 RecordCard。
  */
@@ -100,7 +100,7 @@ const flags = computed(() => {
       </div>
 
       <div class="show-people">
-        <div class="show-row">
+        <div class="show-half">
           <span class="show-role is-payer">
             <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="12" cy="8" r="3.5" />
@@ -110,7 +110,8 @@ const flags = computed(() => {
           </span>
           <span class="show-name">{{ payerName || '未填' }}</span>
         </div>
-        <div class="show-row">
+        <span class="show-divider" aria-hidden="true" />
+        <div class="show-half">
           <span class="show-role is-benef">
             <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="9" cy="8" r="3" />
@@ -271,19 +272,27 @@ const flags = computed(() => {
   color: var(--accent-dark);
 }
 
-/* 付款人與受益人永遠各佔兩行：第一行 ICON 標題，第二行含完整名字的 ICON 徽章 */
+/* 付款人與受益人左右各一半，中間一條低調分割線；各自標題與名字仍分行 */
 .show-people {
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 1px minmax(0, 1fr);
+  align-items: stretch;
   gap: 10px;
 }
 
-.show-row {
+.show-half {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 4px;
   min-width: 0;
+}
+
+.show-divider {
+  align-self: stretch;
+  margin: 2px 0;
+  background: var(--line);
+  opacity: 0.6;
 }
 
 .show-role {
