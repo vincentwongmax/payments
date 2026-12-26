@@ -108,7 +108,7 @@ const flags = computed(() => {
             </svg>
             付款人
           </span>
-          <span class="show-name">{{ payerName || '未填' }}</span>
+          <span class="show-name is-payer">{{ payerName || '未填' }}</span>
         </div>
         <div class="show-row">
           <span class="show-role is-benef">
@@ -121,7 +121,7 @@ const flags = computed(() => {
           </span>
           <div v-if="beneficiaries.length" class="show-benef-list">
             <span v-for="b in beneficiaries" :key="b.id" class="show-benef-item">
-              <span class="show-name">{{ b.name }}</span>
+              <span class="show-name is-benef">{{ b.name }}</span>
               <span v-if="b.amount !== null" class="show-benef-amount">{{ formatAmount(b.amount) }}</span>
             </span>
           </div>
@@ -129,13 +129,12 @@ const flags = computed(() => {
         </div>
       </div>
 
-      <p v-if="note" class="show-note">{{ note }}</p>
-
       <div class="show-bottom">
         <div class="show-amount" :class="{ 'is-empty': !amount }">
           <span v-if="currency" class="show-currency">{{ currency }}</span>
           <span class="show-number">{{ amount || '—' }}</span>
         </div>
+        <p v-if="note" class="show-note">{{ note }}</p>
         <span v-if="showStatus" class="show-status">{{ statusText }}</span>
       </div>
     </div>
@@ -272,7 +271,7 @@ const flags = computed(() => {
   color: var(--accent-dark);
 }
 
-/* 付款人與受益人永遠各佔兩行：第一行 ICON 標題，第二行純文字名字 */
+/* 付款人與受益人永遠各佔兩行：第一行 ICON 標題，第二行含完整名字的 ICON 徽章 */
 .show-people {
   display: flex;
   flex-direction: column;
@@ -323,11 +322,37 @@ const flags = computed(() => {
   gap: 6px;
 }
 
+/* 完整名字的低調銘牌 ICON：柔和中性底＋一顆小色點，不搶角色標題的色 */
 .show-name {
-  color: var(--text);
-  font-size: 14.5px;
-  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 4px 11px 4px 9px;
+  border-radius: 8px;
+  background: #f5f7f3;
+  color: #222923;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: 0.01em;
+  line-height: 1.25;
   overflow-wrap: anywhere;
+}
+
+.show-name::before {
+  flex: none;
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+
+.show-name.is-payer::before {
+  background: #2f6f4e;
+}
+
+.show-name.is-benef::before {
+  background: #2563c9;
 }
 
 .show-benef-amount {
@@ -342,7 +367,9 @@ const flags = computed(() => {
   font-size: 13px;
 }
 
+/* 桌機：備注在金額上方 */
 .show-note {
+  order: -1;
   margin: 0;
   color: var(--muted);
   font-size: 13px;
@@ -412,6 +439,25 @@ const flags = computed(() => {
 
   .show-number {
     font-size: 23px;
+  }
+
+  /* RWD：備注搬到金額右方，靠右顯示 */
+  .show-bottom {
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 10px;
+  }
+
+  .show-note {
+    order: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: right;
+  }
+
+  .show-status {
+    flex-basis: 100%;
   }
 }
 </style>
