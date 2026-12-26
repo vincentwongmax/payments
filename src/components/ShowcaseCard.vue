@@ -3,7 +3,7 @@
  * 美麗卡片模式（設定 → 顯示模式 → 美麗卡片模式）
  * 清爽單層設計：卡片內沒有框中框／底色小格，左側圖片垂直置中，右側文字資訊；
  * 付款人與受益人分兩行、各有含文字的 ICON 徽章標題，標題與名字永遠分行，
- * 名字只顯示純文字；金額放下方、右上角只留小型編輯 ICON；
+ * 名字為純文字（不另加 ICON 外框）；金額放下方、右上角只留小型編輯 ICON；
  * 受益人只顯示已選的，使用者修改過這筆後就不再顯示辨識狀態文字。
  * 按「編輯」只讓該筆切回原本的 RecordCard。
  */
@@ -108,7 +108,7 @@ const flags = computed(() => {
             </svg>
             付款人
           </span>
-          <span class="show-name is-payer">{{ payerName || '未填' }}</span>
+          <span class="show-name">{{ payerName || '未填' }}</span>
         </div>
         <div class="show-row">
           <span class="show-role is-benef">
@@ -121,7 +121,7 @@ const flags = computed(() => {
           </span>
           <div v-if="beneficiaries.length" class="show-benef-list">
             <span v-for="b in beneficiaries" :key="b.id" class="show-benef-item">
-              <span class="show-name is-benef">{{ b.name }}</span>
+              <span class="show-name">{{ b.name }}</span>
               <span v-if="b.amount !== null" class="show-benef-amount">{{ formatAmount(b.amount) }}</span>
             </span>
           </div>
@@ -322,37 +322,12 @@ const flags = computed(() => {
   gap: 6px;
 }
 
-/* 完整名字的低調銘牌 ICON：柔和中性底＋一顆小色點，不搶角色標題的色 */
+/* 名字用純文字：不另加 ICON 外框，讓角色標題 ICON 成為唯一的視覺錨點 */
 .show-name {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  max-width: 100%;
-  padding: 4px 11px 4px 9px;
-  border-radius: 8px;
-  background: #f5f7f3;
-  color: #222923;
-  font-size: 13.5px;
-  font-weight: 650;
-  letter-spacing: 0.01em;
-  line-height: 1.25;
+  color: var(--text);
+  font-size: 14.5px;
+  font-weight: 700;
   overflow-wrap: anywhere;
-}
-
-.show-name::before {
-  flex: none;
-  content: '';
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-}
-
-.show-name.is-payer::before {
-  background: #2f6f4e;
-}
-
-.show-name.is-benef::before {
-  background: #2563c9;
 }
 
 .show-benef-amount {
