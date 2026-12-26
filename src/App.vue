@@ -993,30 +993,34 @@ function onPageClick(event) {
 const nowMs = ref(Date.now())
 const nowTimer = setInterval(() => (nowMs.value = Date.now()), 30000)
 
-/* ---------- 普通文字模式（只影響「付款記錄」那一區） ---------- */
+/* ---------- 顯示模式：普通／美麗卡片／文字，三選一（只影響「付款記錄」那一區） ---------- */
+const DISPLAY_MODES = [
+  { value: 'normal', label: '普通' },
+  { value: 'showcase', label: '美麗' },
+  { value: 'plain', label: '文字' },
+]
 const plainMode = ref(false)
 const plainRows = computed(() => recordCells(records.value, persons.value))
 
-function togglePlainMode() {
-  plainMode.value = !plainMode.value
-  backupNotice.value = plainMode.value
-    ? '已切換成普通文字模式，按「返回」就會看到（點欄位可以直接改）'
-    : '已切換回正常模式，按「返回」就會看到'
-}
-
-/* ---------- 美麗卡片模式（只影響「付款記錄」那一區的顯示外觀） ----------
-   開啟時所有記錄改成 ShowcaseCard；按某一張的「編輯」時，只有那一張切回 RecordCard。
-   關閉時清掉單卡編輯狀態，所有資料與沒更改前完全一樣。 */
+/* 美麗卡片模式：開啟時所有記錄改成 ShowcaseCard；按某一張的「編輯」時，
+   只有那一張切回 RecordCard；切換模式時清掉單卡編輯狀態，資料完全不變。 */
 const cardMode = ref(false)
 const editingCardId = ref('')
 
-function toggleCardMode() {
-  cardMode.value = !cardMode.value
-  editingCardId.value = ''
-  backupNotice.value = cardMode.value
-    ? '已開啟美麗卡片模式，按「返回」就會看到（按卡片上的「編輯」可單筆修改）'
-    : '已關閉美麗卡片模式，所有內容維持不變'
-}
+const displayMode = computed({
+  get: () => (cardMode.value ? 'showcase' : plainMode.value ? 'plain' : 'normal'),
+  set: (mode) => {
+    cardMode.value = mode === 'showcase'
+    plainMode.value = mode === 'plain'
+    editingCardId.value = ''
+    backupNotice.value =
+      mode === 'showcase'
+        ? '已切換成美麗卡片模式，按「返回」就會看到（按卡片上的「編輯」可單筆修改）'
+        : mode === 'plain'
+          ? '已切換成文字模式，按「返回」就會看到（點欄位可以直接改）'
+          : '已切換成普通模式，按「返回」就會看到'
+  },
+})
 
 function startEditCard(record) {
   editingCardId.value = record?.id ?? ''
@@ -4451,7 +4455,7 @@ async function persist() {
     await put('settings', { id: 'shareLinkText', value: linkInput.value })
     /* 匯出前要不要先檢查必填欄位 */
     await put('settings', { id: 'checkBeforeExport', value: checkBeforeExport.value })
-    await put('settings', { id: 'cardMode', value: cardMode.value })
+    await put('settings', { id: 'displayMode', value: displayMode.value })
     /*
      * 要檢查哪些欄位。Vue 的 ref 內容是 Proxy，IndexedDB 不能直接存（會丟
      * DataCloneError），所以要轉成純物件再寫進去。
@@ -4487,7 +4491,7 @@ watch(
     noteCategories,
     linkInput,
     checkBeforeExport,
-    cardMode,
+    displayMode,
     exportRules,
     lockColor,
     pickColor,
@@ -4926,7 +4930,17 @@ onMounted(async () => {
     linkInput.value = settings.find((s) => s.id === 'shareLinkText')?.value ?? ''
     /* 匯出前檢查：預設要檢查（舊資料沒有這個設定時也是要檢查） */
     checkBeforeExport.value = settings.find((s) => s.id === 'checkBeforeExport')?.value !== false
-    cardMode.value = settings.find((s) => s.id === 'cardMode')?.value === true
+    /* 顯示模式：新的 displayMode 優先；舊資料只有 cardMode 就沿用美麗卡片模式 */
+    const savedDisplayMode = settings.find((s) => s.id === 'displayMode')?.value
+    const legacyCardMode = settings.find((s) => s.id === 'cardMode')?.value === true
+    const mode =
+      savedDisplayMode === 'showcase' || savedDisplayMode === 'plain' || savedDisplayMode === 'normal'
+        ? savedDisplayMode
+        : legacyCardMode
+          ? 'showcase'
+          : 'normal'
+    cardMode.value = mode === 'showcase'
+    plainMode.value = mode === 'plain'
     editingCardId.value = ''
     /* 要檢查哪些欄位：舊資料沒有就用預設規則 */
     exportRules.value = normalizeRules(settings.find((s) => s.id === 'exportRules')?.value)
@@ -5221,42 +5235,12 @@ onUnmounted(() => {
         <div class="card-head card-head-inline">
           <h2>顯示模式</h2>
         </div>
-        <p class="hint">
-          普通文字模式只會把「付款記錄」那一區變成表格（每列只剩一個「圖片」按鈕），
-          其他區塊都不變。再按一次這個按鈕就會切回正常模式；重新整理或重新打開 App
-          也會回到正常模式。
-        </p>
-        <button
-          class="btn"
-          :class="{ 'btn-primary': plainMode }"
-          :aria-pressed="plainMode ? 'true' : 'false'"
-          @click="togglePlainMode"
-        >
-          {{ plainMode ? '切換回正常模式' : '切換成普通文字模式' }}
-        </button>
-        <p class="hint">目前：{{ plainMode ? '普通文字模式' : '正常模式' }}</p>
-
-        <div class="display-switch-row">
-          <div class="display-switch-text">
-            <strong>美麗卡片模式</strong>
-            <p class="hint">
-              開啟後，主頁的付款記錄改成另一種風格的卡片：只顯示已選受益人、沒有全選／更多等按鈕；
-              按卡片上的「編輯」時只有那一筆變回原本的編輯模式。關閉後所有內容都維持不變。
-            </p>
-          </div>
-          <button
-            type="button"
-            class="toggle-switch"
-            :class="{ 'is-on': cardMode }"
-            role="switch"
-            :aria-checked="cardMode ? 'true' : 'false'"
-            aria-label="美麗卡片模式"
-            @click="toggleCardMode"
-          >
-            <span class="toggle-knob" />
-          </button>
-        </div>
-        <p class="hint">目前：{{ cardMode ? '美麗卡片模式' : '正常編輯模式' }}</p>
+        <label class="display-mode-field">
+          <span class="display-mode-label">主頁付款記錄顯示方式</span>
+          <select v-model="displayMode" class="input display-mode-select" aria-label="顯示模式">
+            <option v-for="m in DISPLAY_MODES" :key="m.value" :value="m.value">{{ m.label }}</option>
+          </select>
+        </label>
       </section>
 
       <!-- 顏色：三種用途共用一個選盤（7 個內建色 ＋ 自己輸入 HTML 色碼） -->
@@ -7250,68 +7234,22 @@ onUnmounted(() => {
   overflow: visible;
 }
 
-/* 設定頁「美麗卡片模式」切換開關 */
-.display-switch-row {
+/* 設定頁「顯示模式」單一下拉選單（普通／美麗／文字 三選一） */
+.display-mode-field {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  margin-top: 14px;
-  padding: 12px 14px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  flex-direction: column;
+  gap: 6px;
+  max-width: 240px;
 }
 
-.display-switch-text {
-  min-width: 0;
+.display-mode-label {
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 650;
 }
 
-.display-switch-text strong {
-  display: block;
-  font-size: 14px;
-  color: var(--text);
-}
-
-.display-switch-text .hint {
-  margin: 4px 0 0;
-  white-space: normal;
-  overflow: visible;
-  line-height: 1.5;
-}
-
-.toggle-switch {
-  flex: none;
-  position: relative;
-  width: 50px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid var(--line-strong);
-  border-radius: 999px;
-  background: #d8dcd4;
-  cursor: pointer;
-  transition: background 0.2s, border-color 0.2s;
-}
-
-.toggle-switch.is-on {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.toggle-knob {
-  position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 22px;
-  height: 22px;
-  border-radius: 50%;
-  background: #fff;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
-  transition: transform 0.2s;
-}
-
-.toggle-switch.is-on .toggle-knob {
-  transform: translateX(22px);
+.display-mode-select {
+  width: 100%;
 }
 
 /* 收合的小標籤（幾筆／幾個）不是說明文字，不要被截成一行 */
