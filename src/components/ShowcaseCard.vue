@@ -1,17 +1,15 @@
 <script setup>
 /*
  * 美麗卡片模式（設定 → 顯示模式 → 美麗卡片模式）
- * 清爽單層設計：卡片內沒有框中框／底色小格，左側圖片預覽，右側文字資訊；
- * 付款人與受益人分兩行、各有標題，名字配圓形頭像 ICON，
- * 金額放下方、右上角只留一個小型編輯 ICON；受益人只顯示已選的。
+ * 清爽單層設計：卡片內沒有框中框／底色小格，左側圖片垂直置中，右側文字資訊；
+ * 付款人與受益人分兩行、各有含文字的 ICON 徽章標題，標題與名字永遠分行，
+ * 名字只顯示純文字；金額放下方、右上角只留小型編輯 ICON；
+ * 受益人只顯示已選的，使用者修改過這筆後就不再顯示辨識狀態文字。
  * 按「編輯」只讓該筆切回原本的 RecordCard。
  */
 import { computed } from 'vue'
 import { beneficiaryTotals, formatAmount } from '../lib/splits.js'
 import { relativeTime } from '../lib/util.js'
-import { markColorFor, MARK_COLORS } from '../lib/marks.js'
-
-const AVATAR_COLORS = [...MARK_COLORS]
 
 const props = defineProps({
   record: { type: Object, required: true },
@@ -25,22 +23,6 @@ const emit = defineEmits(['view', 'select', 'edit'])
 const r = computed(() => props.record)
 const personById = computed(() => new Map((props.persons ?? []).map((p) => [p.id, p])))
 const nameOf = (id) => personById.value.get(id)?.name ?? r.value?.beneficiaryNames?.[id] ?? ''
-const initials = (name) => String(name ?? '').trim().slice(0, 1).toUpperCase() || '?'
-/* 依人物順序分配不同色，避免雜湊撞色；找不到的人物沿用標記色 */
-const avatarColor = (id) => {
-  const idx = (props.persons ?? []).findIndex((p) => p.id === id)
-  if (idx >= 0) return AVATAR_COLORS[idx % AVATAR_COLORS.length]
-  const markIdx = MARK_COLORS.indexOf(markColorFor(id))
-  return AVATAR_COLORS[markIdx >= 0 ? markIdx : 0]
-}
-const avatarBg = (id) => {
-  const hex = avatarColor(id).replace('#', '')
-  const n = parseInt(hex, 16)
-  const rr = (n >> 16) & 255
-  const gg = (n >> 8) & 255
-  const bb = n & 255
-  return `rgba(${rr}, ${gg}, ${bb}, 0.14)`
-}
 
 const payerName = computed(() => nameOf(r.value.payerId))
 const beneficiaries = computed(() => {
@@ -60,12 +42,14 @@ const addedText = computed(() =>
 const locked = computed(() => !!r.value.locked)
 const unfinished = computed(() => (r.value.splitDraft?.length ?? 0) > 0)
 const imageCount = computed(() => (r.value.url ? 1 : 0) + (r.value.extraImages?.length ?? 0))
+/* 使用者一修改這筆，就不再顯示「已辨識／未辨識」等狀態文字 */
+const showStatus = computed(() => !r.value.userEdited)
 const statusText = computed(() => {
   if (r.value.ocrStatus === 'running') return '辨識中'
-  if (r.value.ocrStatus === 'error') return '辨識失敗'
-  if (r.value.ocrStatus === 'none') return '手動新增'
-  if (r.value.ocrStatus === 'skipped') return '已跳過'
-  if (r.value.ocrStatus !== 'done') return '等待辨識'
+  if (r.value.ocrStatus === 'error') return '未辨識'
+  if (r.value.ocrStatus === 'none') return '未辨識'
+  if (r.value.ocrStatus === 'skipped') return '未辨識'
+  if (r.value.ocrStatus !== 'done') return '未辨識'
   return '已辨識'
 })
 const flags = computed(() => {
@@ -117,25 +101,26 @@ const flags = computed(() => {
 
       <div class="show-people">
         <div class="show-row">
-          <span class="show-role">付款人</span>
-          <span class="show-person">
-            <span
-              class="show-avatar"
-              :style="payerName ? { background: avatarBg(r.payerId), color: avatarColor(r.payerId) } : null"
-              aria-hidden="true"
-            >{{ initials(payerName) }}</span>
-            <span class="show-name">{{ payerName || '未填' }}</span>
+          <span class="show-role is-payer">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="8" r="3.5" />
+              <path d="M5 20a7 7 0 0 1 14 0" />
+            </svg>
+            付款人
           </span>
+          <span class="show-name">{{ payerName || '未填' }}</span>
         </div>
         <div class="show-row">
-          <span class="show-role">受益人</span>
+          <span class="show-role is-benef">
+            <svg viewBox="0 0 24 24" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="9" cy="8" r="3" />
+              <path d="M3 20a6 6 0 0 1 12 0" />
+              <path d="M16 5.5a3 3 0 0 1 0 5.5M17 14a6 6 0 0 1 4 6" />
+            </svg>
+            受益人
+          </span>
           <div v-if="beneficiaries.length" class="show-benef-list">
-            <span v-for="b in beneficiaries" :key="b.id" class="show-person">
-              <span
-                class="show-avatar"
-                :style="{ background: avatarBg(b.id), color: avatarColor(b.id) }"
-                aria-hidden="true"
-              >{{ initials(b.name) }}</span>
+            <span v-for="b in beneficiaries" :key="b.id" class="show-benef-item">
               <span class="show-name">{{ b.name }}</span>
               <span v-if="b.amount !== null" class="show-benef-amount">{{ formatAmount(b.amount) }}</span>
             </span>
@@ -151,7 +136,7 @@ const flags = computed(() => {
           <span v-if="currency" class="show-currency">{{ currency }}</span>
           <span class="show-number">{{ amount || '—' }}</span>
         </div>
-        <span class="show-status">{{ statusText }}</span>
+        <span v-if="showStatus" class="show-status">{{ statusText }}</span>
       </div>
     </div>
   </article>
@@ -182,10 +167,10 @@ const flags = computed(() => {
   box-shadow: 0 0 0 3px var(--pick-soft);
 }
 
-/* 左側：圖片預覽 */
+/* 左側：圖片預覽垂直置中 */
 .show-side {
   flex: none;
-  align-self: flex-start;
+  align-self: center;
 }
 
 .show-pic {
@@ -287,61 +272,62 @@ const flags = computed(() => {
   color: var(--accent-dark);
 }
 
-/* 付款人與受益人分兩行，各有標題 */
+/* 付款人與受益人永遠各佔兩行：第一行 ICON 標題，第二行純文字名字 */
 .show-people {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 
 .show-row {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
   min-width: 0;
 }
 
 .show-role {
-  flex: none;
-  min-width: 38px;
-  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 8px;
   font-size: 11px;
-  font-weight: 650;
-  letter-spacing: 0.04em;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.2;
+}
+
+.show-role.is-payer {
+  background: #eaf3ed;
+  color: #2f6f4e;
+}
+
+.show-role.is-benef {
+  background: #e8eff9;
+  color: #2563c9;
 }
 
 .show-benef-list {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 10px;
+  gap: 4px 12px;
   min-width: 0;
 }
 
-.show-person {
+.show-benef-item {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 6px;
-  min-width: 0;
-}
-
-.show-avatar {
-  flex: none;
-  display: inline-grid;
-  place-items: center;
-  width: 23px;
-  height: 23px;
-  border-radius: 50%;
-  font-size: 11px;
-  font-weight: 800;
-  line-height: 1;
 }
 
 .show-name {
   color: var(--text);
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 700;
+  overflow-wrap: anywhere;
 }
 
 .show-benef-amount {
@@ -353,7 +339,7 @@ const flags = computed(() => {
 
 .show-empty {
   color: var(--muted);
-  font-size: 12.5px;
+  font-size: 13px;
 }
 
 .show-note {

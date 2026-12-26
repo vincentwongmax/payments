@@ -487,6 +487,38 @@ const records = ref([])
 const fileInputEl = ref(null)
 const storageError = ref('')
 
+/*
+ * 使用者一修改這筆記錄就標 userEdited（美麗卡片模式用來隱藏「已辨識／未辨識」）。
+ * 以「可編輯欄位的簽章」比對：OCR 自己寫入的結果會同步更新 base，不算使用者修改。
+ */
+const EDIT_FIELDS = [
+  'payerId',
+  'beneficiaryIds',
+  'amount',
+  'currency',
+  'paidAtText',
+  'note',
+  'splits',
+  'splitDraft',
+]
+const editSignature = (r) => JSON.stringify(EDIT_FIELDS.map((k) => r?.[k] ?? null))
+const editBase = new Map()
+watch(
+  records,
+  () => {
+    for (const r of records.value) {
+      if (r.userEdited) continue
+      const sig = editSignature(r)
+      if (editBase.has(r.id)) {
+        if (editBase.get(r.id) !== sig) r.userEdited = true
+      } else {
+        editBase.set(r.id, sig)
+      }
+    }
+  },
+  { deep: true },
+)
+
 let seqCounter = 0
 const nextSeq = () => ++seqCounter
 const stamp = () => fmtDateTime(Date.now()).replace(/[-: ]/g, '')
@@ -2273,9 +2305,11 @@ async function runOcr() {
             rec.amount = String(pick.value)
           }
           rec.ocrStatus = 'done'
+          editBase.set(rec.id, editSignature(rec))
         } catch (e) {
           rec.ocrStatus = 'error'
           rec.ocrError = `辨識失敗：${e?.message ?? e}`
+          editBase.set(rec.id, editSignature(rec))
         }
         rec.ocrProgress = 100
         ocrDone.value++
@@ -4269,6 +4303,8 @@ function serializeRecord(r) {
     fileTimeSource: r.fileTimeSource,
     hash: r.hash,
     ocrStatus: r.ocrStatus,
+    /* 使用者改過這筆：美麗卡片模式不再顯示「已辨識／未辨識」 */
+    userEdited: !!r.userEdited,
     ocrProgress: r.ocrProgress,
     ocrText: r.ocrText,
     ocrError: r.ocrError,
