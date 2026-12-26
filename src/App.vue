@@ -1,6 +1,7 @@
 <script setup>
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import RecordCard from './components/RecordCard.vue'
+import ShowcaseCard from './components/ShowcaseCard.vue'
 import DecimenPanel from './components/DecimenPanel.vue'
 import { addAlias, blobToBase64, fromBackup, mergeRecords, normalizeName, remapRecords, resolvePersons, toBackup } from './lib/backup.js'
 import { del, getAll, put } from './lib/db.js'
@@ -969,6 +970,29 @@ function togglePlainMode() {
   backupNotice.value = plainMode.value
     ? '已切換成普通文字模式，按「返回」就會看到（點欄位可以直接改）'
     : '已切換回正常模式，按「返回」就會看到'
+}
+
+/* ---------- 美麗卡片模式（只影響「付款記錄」那一區的顯示外觀） ----------
+   開啟時所有記錄改成 ShowcaseCard；按某一張的「編輯」時，只有那一張切回 RecordCard。
+   關閉時清掉單卡編輯狀態，所有資料與沒更改前完全一樣。 */
+const cardMode = ref(false)
+const editingCardId = ref('')
+
+function toggleCardMode() {
+  cardMode.value = !cardMode.value
+  editingCardId.value = ''
+  backupNotice.value = cardMode.value
+    ? '已開啟美麗卡片模式，按「返回」就會看到（按卡片上的「編輯」可單筆修改）'
+    : '已關閉美麗卡片模式，所有內容維持不變'
+}
+
+function startEditCard(record) {
+  editingCardId.value = record?.id ?? ''
+  selectRecord(record)
+}
+
+function finishEditCard() {
+  editingCardId.value = ''
 }
 
 /* ---------- 顏色：鎖定框線、選取外框與「還沒填完」的顏色可以自己選 ---------- */
@@ -4391,6 +4415,7 @@ async function persist() {
     await put('settings', { id: 'shareLinkText', value: linkInput.value })
     /* 匯出前要不要先檢查必填欄位 */
     await put('settings', { id: 'checkBeforeExport', value: checkBeforeExport.value })
+    await put('settings', { id: 'cardMode', value: cardMode.value })
     /*
      * 要檢查哪些欄位。Vue 的 ref 內容是 Proxy，IndexedDB 不能直接存（會丟
      * DataCloneError），所以要轉成純物件再寫進去。
@@ -4426,6 +4451,7 @@ watch(
     noteCategories,
     linkInput,
     checkBeforeExport,
+    cardMode,
     exportRules,
     lockColor,
     pickColor,
@@ -4594,6 +4620,7 @@ async function reloadSheetData() {
 async function switchSheet(id) {
   if (!id || id === currentSheetId.value) return
   await persist()
+  editingCardId.value = ''
   for (const r of records.value) revoke(r.url)
   currentSheetId.value = id
   await reloadSheetData()
@@ -4863,6 +4890,8 @@ onMounted(async () => {
     linkInput.value = settings.find((s) => s.id === 'shareLinkText')?.value ?? ''
     /* 匯出前檢查：預設要檢查（舊資料沒有這個設定時也是要檢查） */
     checkBeforeExport.value = settings.find((s) => s.id === 'checkBeforeExport')?.value !== false
+    cardMode.value = settings.find((s) => s.id === 'cardMode')?.value === true
+    editingCardId.value = ''
     /* 要檢查哪些欄位：舊資料沒有就用預設規則 */
     exportRules.value = normalizeRules(settings.find((s) => s.id === 'exportRules')?.value)
     /* 外觀顏色：存壞了或沒存過就回到預設色 */
@@ -5170,6 +5199,28 @@ onUnmounted(() => {
           {{ plainMode ? '切換回正常模式' : '切換成普通文字模式' }}
         </button>
         <p class="hint">目前：{{ plainMode ? '普通文字模式' : '正常模式' }}</p>
+
+        <div class="display-switch-row">
+          <div class="display-switch-text">
+            <strong>美麗卡片模式</strong>
+            <p class="hint">
+              開啟後，主頁的付款記錄改成另一種風格的卡片：只顯示已選受益人、沒有全選／更多等按鈕；
+              按卡片上的「編輯」時只有那一筆變回原本的編輯模式。關閉後所有內容都維持不變。
+            </p>
+          </div>
+          <button
+            type="button"
+            class="toggle-switch"
+            :class="{ 'is-on': cardMode }"
+            role="switch"
+            :aria-checked="cardMode ? 'true' : 'false'"
+            aria-label="美麗卡片模式"
+            @click="toggleCardMode"
+          >
+            <span class="toggle-knob" />
+          </button>
+        </div>
+        <p class="hint">目前：{{ cardMode ? '美麗卡片模式' : '正常編輯模式' }}</p>
       </section>
 
       <!-- 顏色：三種用途共用一個選盤（7 個內建色 ＋ 自己輸入 HTML 色碼） -->
@@ -5786,8 +5837,8 @@ onUnmounted(() => {
         還沒有記錄。可以「上傳圖片」一次選多張、「貼上圖片」貼上剪貼簿的截圖，或「新增記錄」自己填。
       </p>
 
-      <!-- 普通文字模式：只有文字與一個「圖片」按鈕，點欄位可以直接改 -->
-      <div v-else-if="plainMode" class="plain-wrap">
+      <!-- 普通文字模式：只有文字與一個「圖片」按鈕，點欄位可以直接改（美麗卡片模式優先） -->
+      <div v-else-if="!cardMode && plainMode" class="plain-wrap">
         <p class="hint plain-tip">點欄位就可以直接修改（付錢人、受益人也可以選）。</p>
         <!-- 沒有圖片的那一列按「無」補圖用（跟卡片上的「無圖」一樣，可以一次選多張） -->
         <input
@@ -5877,6 +5928,46 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      </div>
+
+      <div v-else-if="cardMode" class="recs">
+        <template v-for="r in records" :key="r.id">
+          <ShowcaseCard
+            v-if="editingCardId !== r.id"
+            :record="r"
+            :persons="persons"
+            :index-label="seqLabels.get(r.id) ?? ''"
+            :active="selectedId === r.id"
+            :now="nowMs"
+            @view="openViewer"
+            @select="selectRecord"
+            @edit="startEditCard"
+          />
+          <RecordCard
+            v-else
+            :record="r"
+            :persons="persons"
+            :note-categories="noteCategories"
+            :index-label="seqLabels.get(r.id) ?? ''"
+            :active="selectedId === r.id"
+            :now="nowMs"
+            :needs="needIds.has(r.id)"
+            :miss-fields="needFields.get(r.id) ?? []"
+            :in-card-edit="true"
+            @view="openViewer"
+            @remove="removeRecord"
+            @more="openMoreRecord"
+            @retry="retryOcr"
+            @skip="skipOcr"
+            @rename-source="renameSourceFrom"
+            @pick-note="onPickNoteCategory"
+            @save-note="onSaveNoteCategory"
+            @attach="attachImage"
+            @select="selectRecord"
+            @edit-splits="openSplitDialog"
+            @finish-card-edit="finishEditCard"
+          />
+        </template>
       </div>
 
       <div v-else class="recs">
@@ -7121,6 +7212,70 @@ onUnmounted(() => {
 .view-settings .hint.open {
   white-space: normal;
   overflow: visible;
+}
+
+/* 設定頁「美麗卡片模式」切換開關 */
+.display-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin-top: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.display-switch-text {
+  min-width: 0;
+}
+
+.display-switch-text strong {
+  display: block;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.display-switch-text .hint {
+  margin: 4px 0 0;
+  white-space: normal;
+  overflow: visible;
+  line-height: 1.5;
+}
+
+.toggle-switch {
+  flex: none;
+  position: relative;
+  width: 50px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: #d8dcd4;
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s;
+}
+
+.toggle-switch.is-on {
+  border-color: var(--accent);
+  background: var(--accent);
+}
+
+.toggle-knob {
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.22);
+  transition: transform 0.2s;
+}
+
+.toggle-switch.is-on .toggle-knob {
+  transform: translateX(22px);
 }
 
 /* 收合的小標籤（幾筆／幾個）不是說明文字，不要被截成一行 */

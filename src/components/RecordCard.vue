@@ -19,6 +19,8 @@ const props = defineProps({
   needs: { type: Boolean, default: false },
   /* 還沒填的欄位（payer／beneficiary／amount／paidAt／note）→ 那幾個欄位自己框起來 */
   missFields: { type: Array, default: () => [] },
+  /* 美麗卡片模式下，按「編輯」單筆切回來的那張卡：多一顆「完成」按鈕回卡片模式 */
+  inCardEdit: { type: Boolean, default: false },
 })
 const emit = defineEmits([
   'view',
@@ -32,6 +34,7 @@ const emit = defineEmits([
   'attach',
   'select',
   'edit-splits',
+  'finish-card-edit',
 ])
 
 const r = computed(() => props.record)
@@ -474,6 +477,15 @@ function toggleBeneficiary(id) {
           @click="emit('rename-source', r)"
         >
           {{ indexLabel }}
+        </button>
+        <button
+          v-if="inCardEdit"
+          type="button"
+          class="btn btn-icon card-edit-done"
+          title="完成編輯，回到美麗卡片模式"
+          @click.stop="emit('finish-card-edit', r)"
+        >
+          完成
         </button>
       </div>
 
@@ -1005,6 +1017,20 @@ function toggleBeneficiary(id) {
 
 .spacer {
   flex: 1;
+}
+
+/* 美麗卡片模式單筆編輯的「完成」按鈕：回到美麗卡片外觀 */
+.card-edit-done {
+  flex: none;
+  border-color: rgba(31, 74, 54, 0.34);
+  background: #eaf5ee;
+  color: #1d5338;
+  font-weight: 700;
+}
+
+.card-edit-done:hover {
+  border-color: #2f6f4e;
+  background: #d9ecdff;
 }
 
 /* 手機版才會出現的換行點（桌機版不佔位） */
